@@ -10,7 +10,7 @@
 // Timeline: title eases in from black-ish, "Press Any Key" follows a
 // beat later and breathes on a slow swell. The FIRST raw input after
 // min_show_s (any key, mouse button, or pad button — see the engine's
-// any_input_just_pressed) unlocks the camera immediately and starts the
+// any_input_just_pressed — except volume.rhai's three keys) unlocks the camera immediately and starts the
 // fade-out; when it completes the script goes dormant.
 
 let t = 0.0;          // seconds since load
@@ -52,7 +52,12 @@ fn on_update() {
     }
 
     if dismiss_t < 0.0 {
-        if t >= get_field(me, "title", "min_show_s") && any_input_just_pressed() {
+        // The volume keys (volume.rhai) leave the card up: turning the
+        // sound down before beginning is not beginning.
+        let volume_key = is_action_just_pressed("volume_down")
+            || is_action_just_pressed("volume_up")
+            || is_action_just_pressed("music_toggle");
+        if t >= get_field(me, "title", "min_show_s") && any_input_just_pressed() && !volume_key {
             dismiss_t = 0.0;
             // The camera frees the moment the key lands; only the card
             // itself lingers through the fade.

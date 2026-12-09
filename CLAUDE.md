@@ -148,6 +148,13 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   since Flint #2076 a run that asked for any sound ends with `[sound]`
   lines naming each sound and bus asked for that doesn't exist (also the
   F3 Audio panel and `--perf-report`'s `sound`).
+- The PLAYER's volumes (#21, `volume.rhai`: `-`/`=` master, `M` music)
+  are `set_user_bus_volume`, a second factor under every game fade, kept
+  between runs in `<config>/float/audio.toml` (flint.toml's id; on the web
+  `localStorage`). They reach EVERY windowed run on the machine, so a run
+  that must hear the game's own mix passes `--save-dir <empty dir>`
+  (`cap.py` does, `fresh_saves`; a playtest reads none). The launch flags
+  (`--music-volume`, `play_sfx_only.bat`) stay the developer's.
 - `blend_to` writes the animator's `blend_target` field; the engine
   clears it when the crossfade completes (`skeletal_sync.rs` `write_back`,
   called from `AnimationSystem::update`). Before that fix the field was
@@ -408,6 +415,18 @@ birds.rhai flies the full V across the locked camera's view screen-left
 → screen-right (`title_distance`/`title_height`, closer + lower than
 ambient passes; length = 3.4 × distance; hour-blind, still storm-shy;
 birds keep flying if the card is dismissed mid-crossing).
+
+Player volume ✅ (#21): `volume.rhai` (volume_controller entity, no
+component). `volume_down`/`volume_up` (Minus/Equal, numpad -/+; held keys
+repeat after 0.45 s every 0.12 s) step `set_user_bus_volume("master")` in
+ten steps heard at (step/10)²; `music_toggle` (M) sets the music bus 0 or 1.
+No menu: one line low on screen (y 0.80) in the title's type — sprites
+`hud_*.png` from `tools/generate_title.py`, cropped to ONE band so they
+share a height (the generator checks volume.rhai's `*_W`/`LINE_H_FRAC`
+consts) — fades in on the key, holds 2 s, goes. A quiet left from last run
+(master < full, music off) is said once at 2.6 s, as PRESS ANY KEY comes up.
+title.rhai does NOT dismiss on these three keys. Touch: none — the device's
+volume keys (input.toml says why).
 
 Day-length ramp + day-0 title loop ✅: the opening days pass in a blur —
 effective day length is `day_length_sec` × 0.1/0.2/0.4/0.7/1.0 for days

@@ -39,7 +39,9 @@ package.bat [version]     # build + assemble dist/Float-<version>-win64.zip
 ```
 
 Mouse or right stick to look. `A`/`D` or left stick to scoot around the raft's
-edge. `F3` opens the debug panels. `Escape` releases the cursor.
+edge. `-` and `=` (or the numpad's `-` and `+`) turn the whole game down and up,
+`M` turns the music off and on; both are remembered between runs. `F3` opens the
+debug panels. `Escape` releases the cursor.
 
 Schemas layer engine-first, game-second:
 `--schemas engine\schemas --schemas schemas`.
