@@ -14,14 +14,42 @@ scene = "scenes/float.scene.toml"
 # The game's input layer, over the engine's built-in bindings.
 input = "config/input.toml"
 
-# The engine's packages the game uses (ADR 0136). The kernel and the
-# standard packages (procgen, debug-hud) are in unless set to false; a
-# feature package is in only when it is listed here, as `living = "*"`
-# (living props), `music`, `rhythm` or `ai`. `flint build` builds a player
-# and a CLI with these and nothing else; `flint package used --write`
-# lists what the game uses.
+# The engine's packages the game uses (ADR 0136, 0138). The kernel and the
+# standard packages are in unless set to false; a feature package (living,
+# music, rhythm, vehicle, rig-2d, ai) is in only when it is listed here.
+# `flint build` builds a player and a CLI with these and nothing else;
+# `flint package used` says what the game's scenes, scripts and models use.
 [packages]
-# Nothing here makes a model or texture from a *.procgen.toml spec, so
-# procgen is left out (`flint package used` finds none), and with it
-# flint-procgen and flint-wooze. The F3/F4 panels (debug-hud) stay.
+# What Float uses, as `flint package used` finds it (engine at 025f8843).
+animation = "*"   # the body's animator (blend_to)
+audio = "*"       # every audio_source, play_sound / play_sound_at, the lowpass
+ocean = "*"       # the sea itself, ocean_height / ocean_normal / ocean_velocity_y
+particles = "*"   # the rain_emitter
+reality = "*"     # the tears (matrix, blood, drunk, tron) and the underwater style
+rig = "*"         # body.glb's skin, its skeleton and the eye's bone_probe
+# The F3 panels stay (debug-hud is standard, so it needs no line). Set
+# `debug-hud = false` here for a shipped build without them.
+
+# Standard packages nothing in Float uses, left out of both binaries.
+# Nothing makes a model or texture from a *.procgen.toml spec, so procgen
+# goes, and with it flint-procgen and flint-wooze. The raft is transform-
+# driven and the seat is the camera: no collider, no character controller.
+# HDR bloom (post_process.bloom_*) is the kernel's; display-bloom is the
+# glyph-crossing glow over ASCII-like styles. The title card draws with
+# on_draw_ui's draw_sprite_ex, not sprite components.
 procgen = false
+physics = false
+first-person = false
+terrain = false
+grass = false
+sprite = false
+flipbook = false
+panels = false
+display-bloom = false
+ascii = false
+contour = false
+invert = false
+kuwahara = false
+palette-style = false
+pencil = false
+watercolor = false
