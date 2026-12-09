@@ -544,6 +544,32 @@ a different fps takes a different number of draws per second, so weather gusts
 (which reshape the spectrum) can still put its swell/dunk timing off the final
 run's. Shoot generously and trim. Narrow an event's window to pin its timing (the whale shot does).
 
+The films have their sound (#17). A filmed take passes `--sound-out
+<shot>/sound.wav` (with `--frame-step` the mixer runs on the game clock with
+no device, Flint #2067). The WAV starts at game time 0, and frame `f_0001` is
+the shot's t0, so a clip from game time `s` cuts the WAV at `s`. It ends where
+the take's LAST frame begins, so that frame has no sound under it
+(`frames_heard`; the hero uses only those). The same shot filmed twice gives
+byte-identical sound (and frames). A probe flashing the frame and playing a
+click on the same frame lands within 0.2 ms in the master mp4. The ears are
+the camera: the seat's eye, or the camera boat for external views. Every
+shot keeps that (see `shots.py`'s docstring); `sound=False` would film one
+silent. The external seat copy also stops publishing `seat.submerged`, or an
+unseen dunk would muffle a dry picture. Previews and stills pass `--mute`;
+filmed takes keep `--music-volume 0` while `audio/music_*.ogg` are
+placeholders (`cap.py --music` films them). GOTCHA: kira CLAMPS its output at
+±1.0 (`renderer.rs`), so a mix over full scale is flat-topped in the WAV, as
+it is at the speakers, and no gain afterwards mends it. `tools/showcase/sound.py`
+counts those samples (`CLIPPED` in the take's line). The cure is less on the
+sfx bus for that take (`sfx_volume`; bus gain sits under every script
+volume, so the balance holds). The storm's thunder reaches +4.4 dB at the
+game's own level, so it films at 0.5. `sound.json` holds each take's peak,
+RMS and the trim that keeps the filmed span ≤ −1 dB. `encode.py` puts AAC
+128 kb/s under every clip, an equal-power `acrossfade` under each `xfade`,
+and fades at clip ends except the hero's loop point, which is continuous. It
+keeps the game's level by default (about −34 LUFS, the storm −18); `--lufs
+-23` brings each clip to a loudness capped by its peak.
+
 ## Debug controls in play
 
 F3 toggles the panels (grouped into ≤3 scrollable columns, size-balanced

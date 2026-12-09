@@ -4,6 +4,18 @@ Each shot: t=(t0, t1) game seconds to capture; set=[(table, field, value)];
 camera={...showcase_camera.rhai params} for an external view (omit = the
 first-person seat); input="time action ...;..." (input_script.rhai format);
 fps (30); step (game s per frame, default 1/fps); title (keep the card).
+
+Sound: a filmed take records its mix (cap.py --sound-out). The ears are the
+camera's. For the seat's shots that is the eye; for an external view it is the
+camera boat, which every shot here keeps: the raft's washes, slaps and creaks
+are placed sounds, so from a camera 7-20 m off they are as quiet and as far
+to one side as the picture puts them, and the beds, rain, thunder, whale and
+birds play unplaced and are the same anywhere. Hearing the seat from a camera
+twenty metres away would make the raft loud in a frame where it is small.
+(cap.py's external seat copy stops publishing `submerged`, so a dunk of the
+unseen eye doesn't muffle a dry picture.) sound=False films a shot silent.
+sfx_volume (cap.FILM_SFX, 1.0 = the game's level) films with less on the sfx
+bus, for a shot whose mix would clip.
 """
 
 TOD = "entities.tod.time_of_day"
@@ -73,8 +85,11 @@ SHOTS = {
                     look_ride=0.0, ride=0.5, fov=42.0),
     ),
     # Weather: a storm from the seat. Rain streaks, impact rings, lightning.
+    # Its thunder peaks at +4.4 dB at the game's own level, over the clamp
+    # at full scale (live play clips it too); half the sfx bus keeps it whole.
     "storm": dict(
         t=(1.5, 19.5),
+        sfx_volume=0.5,
         set=tod(15.0) + weather(4) + QUIET
             + [(WX, "strike_min_s", 2.0), (WX, "strike_max_s", 6.0), (WX, "near_strike_chance", 0.5)],
         input=moves(ease("RightStickX", 7.0, 12.0, -0.3)),
