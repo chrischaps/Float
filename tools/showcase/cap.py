@@ -15,11 +15,22 @@ Each shot runs flint-player on a patched copy of scenes/float.scene.toml:
   * `--frame-step 1/fps` advances the game exactly one frame per frame and
     every frame between t0 and t1 is written, so the footage is smooth however
     slow the capture runs and every run of a shot plays out identically
-    (apart from the scripts' own random draws: weather, birds, scheduling).
+    (the scripts' random draws are seeded under --frame-step, Flint #635);
+  * a filmed take keeps its sound: --frame-step mixes on the game clock with
+    no device (Flint #2067) and --sound-out writes that mix as
+    <out>/<shot>/sound.wav, game time 0 to the exit, heard from the camera
+    (the seat's eye, or showcase_camera.rhai's for an external view). It is
+    the same every run. sound.json beside it holds the filmed span's peak and
+    RMS, and the gain (if any) that keeps the peak at or under -1 dB
+    (tools/showcase/sound.py). The music bus is held at 0 for the whole run
+    (--music-volume, Flint #2071) while audio/music_*.ogg are placeholders;
+    --music films the beds too. A time-lapse shot (step != 1/fps) and a shot
+    with sound=False are muted, as are previews and stills (--mute).
 
 --preview: 640x360, a frame every 0.5 s, stitched into <out>/<shot>_sheet.jpg.
-Default (final): 1920x1080 at 30 fps into <out>/<shot>/f_NNNN.png, then
-<out>/<shot>.mp4 (x264 CRF 14 master; site encodes are made from it).
+Default (final): 1920x1080 at 30 fps into <out>/<shot>/f_NNNN.png + sound.wav,
+then <out>/<shot>.mp4 (x264 CRF 14 + AAC 256 kb/s master; the site encodes are
+made from the frames and the WAV, tools/showcase/encode.py).
 
 Shots live in tools/showcase/shots.py. Temp scenes/scripts are named _cap_*
 and removed afterwards.
@@ -37,8 +48,13 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLAYER = os.path.join(ROOT, "engine", "target", "release", "flint-player.exe")
+# The sfx bus's level for every filmed take (--sfx-volume, held the whole run).
+# It sits under every volume a script sets, so the mix keeps its balance and
+# only its level moves, before kira clamps the output at full scale.
+FILM_SFX = 1.0
 sys.path.insert(0, HERE)
 from shots import SHOTS  # noqa: E402
+import sound  # noqa: E402
 
 
 def rhai_value(v):
@@ -84,6 +100,12 @@ def seat_script(external):
         assert n == 2, "seat_camera.rhai: camera writes moved"
         src, n = re.subn(r"if uw_mix > 0\.001 \{", "if false && uw_mix > 0.001 {", src)
         assert n == 1, "seat_camera.rhai: underwater block moved"
+        # The ears are the camera's, and the camera isn't under: without this
+        # a dunk of the (unseen) seat eye would muffle the whole mix to 400 Hz
+        # and play the plunge one-shots over a dry picture.
+        src, n = re.subn(r"let sub_now = clamp\(d / full_m, 0\.0, 1\.0\);",
+                         "let sub_now = 0.0; // (cap) external view: the ears are dry", src)
+        assert n == 1, "seat_camera.rhai: submerged publish moved"
     return src
 
 
@@ -141,7 +163,20 @@ def build_variant(name, shot):
     return scene_out, inp, temps
 
 
-def run_shot(name, out, preview, keep=False):
+def audio_flags(shot, preview, step, fps, frames_dir, music):
+    """The player's sound flags, and whether the take writes a sound.wav."""
+    filmed = (not preview and shot.get("sound", True)
+              and abs(step * fps - 1.0) < 1e-9)
+    if not filmed:
+        return ["--mute"], False
+    words = ["--sound-out", os.path.join(frames_dir, "sound.wav"),
+             "--sfx-volume", repr(float(shot.get("sfx_volume", FILM_SFX)))]
+    if not music:
+        words += ["--music-volume", "0"]
+    return words, True
+
+
+def run_shot(name, out, preview, keep=False, music=False):
     shot = SHOTS[name]
     scene, inp, temps = build_variant(name, shot)
     fps = shot.get("fps", 30)
@@ -158,14 +193,16 @@ def run_shot(name, out, preview, keep=False):
         every, frames_dir = step, os.path.join(out, name)
     shutil.rmtree(frames_dir, ignore_errors=True)
     os.makedirs(frames_dir)
+    frames_dir = os.path.abspath(frames_dir)   # the player's cwd is ROOT
+    audio, heard = audio_flags(shot, preview, step, fps, frames_dir, music)
     cmd = [PLAYER, scene, "--schemas", "engine/schemas", "--schemas", "schemas",
-           "--width", str(w), "--height", str(h), "--music-volume", "0", "--sfx-volume", "0",
+           "--width", str(w), "--height", str(h)] + audio + [
            "--frame-step", repr(step), "--input-script", inp,
            "--screenshot", os.path.join(frames_dir, "f.png"), "--screenshot-at", repr(t0),
            "--screenshot-every", repr(every), "--exit-after", repr(t1)]
     if not preview:
         cmd += ["--msaa", "4"]
-    env = dict(os.environ, FLINT_VSYNC="0", RUST_LOG="warn,script=info")
+    env = dict(os.environ, FLINT_VSYNC="0", RUST_LOG="warn,script=info,report=info")
     try:
         r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
@@ -179,16 +216,35 @@ def run_shot(name, out, preview, keep=False):
     log = r.stdout + r.stderr
     with open(os.path.join(out, name + "_log.txt"), "w", encoding="utf-8") as f:
         f.write(log)
-    errs = [l for l in log.splitlines() if ("rror" in l or "panic" in l) and "atlas" not in l]
+    errs = [l for l in log.splitlines() if ("rror" in l or "panic" in l) and "atlas" not in l
+            and "no errors" not in l]
     frames = sorted(glob.glob(os.path.join(frames_dir, "f_*.png")))
-    msg = "%s: %d frames%s" % (name, len(frames), ("; " + " | ".join(errs[:4])) if errs else "")
+    info = None
+    if heard and frames:
+        wav = os.path.join(frames_dir, "sound.wav")
+        if os.path.exists(wav):
+            info = sound.measure(wav, t0, len(frames), fps)
+            info.update(shot=name, fps=fps, frames=len(frames), music=music,
+                        sfx_volume=float(shot.get("sfx_volume", FILM_SFX)))
+            sound.write_sidecar(frames_dir, info)
+        else:
+            errs.append("no sound.wav written")
+    msg = "%s: %d frames, %s%s" % (name, len(frames), sound.line(info),
+                                   ("; " + " | ".join(errs[:4])) if errs else "")
     if preview:
         sheet(frames, os.path.join(out, name + "_sheet.jpg"), t0, every)
     elif frames:
         mp4 = os.path.join(out, name + ".mp4")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(fps), "-i",
-                        os.path.join(frames_dir, "f_%04d.png"), "-c:v", "libx264", "-crf", "14",
-                        "-preset", "slow", "-pix_fmt", "yuv420p", mp4], check=True)
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(fps), "-i",
+               os.path.join(frames_dir, "f_%04d.png")]
+        if info:
+            # f_0001 is game time t0, and so is this sample of the WAV (the
+            # last frame has none under it: the run ends as it begins)
+            cmd += sound.input_args(frames_dir, t0, info["seconds"])
+            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-af", sound.gain_filter(info),
+                    "-c:a", "aac", "-b:a", "256k"]
+        cmd += ["-c:v", "libx264", "-crf", "14", "-preset", "slow", "-pix_fmt", "yuv420p", mp4]
+        subprocess.run(cmd, check=True)
     return msg
 
 
@@ -197,7 +253,7 @@ def run_still(name, shot, scene, inp, temps, out, t0, preview):
     w, h = (960, 540) if preview else shot.get("size", (2560, 1440))
     png = os.path.join(out, name + ".png")
     cmd = [PLAYER, scene, "--schemas", "engine/schemas", "--schemas", "schemas",
-           "--width", str(w), "--height", str(h), "--music-volume", "0", "--sfx-volume", "0",
+           "--width", str(w), "--height", str(h), "--mute",
            "--frame-step", repr(1.0 / shot.get("fps", 30)), "--input-script", inp,
            "--screenshot", png, "--screenshot-at", repr(t0), "--exit-after", repr(t0 + 0.2)]
     if not preview:
@@ -239,11 +295,13 @@ def main():
     ap.add_argument("--keep", action="store_true", help="leave the _cap_ temp files")
     ap.add_argument("--out", default=os.path.join(ROOT, "renders", "showcase"))
     ap.add_argument("-j", type=int, default=2)
+    ap.add_argument("--music", action="store_true",
+                    help="film the music beds too (they are placeholders until the real tracks)")
     a = ap.parse_args()
     names = list(SHOTS) if a.shots == ["all"] else a.shots
     os.makedirs(a.out, exist_ok=True)
     with cf.ThreadPoolExecutor(a.j) as ex:
-        for msg in ex.map(lambda n: run_shot(n, a.out, a.preview, a.keep), names):
+        for msg in ex.map(lambda n: run_shot(n, a.out, a.preview, a.keep, a.music), names):
             print(msg, flush=True)
 
 

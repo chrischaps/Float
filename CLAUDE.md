@@ -104,8 +104,10 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   `play_sound_at(name,x,y,z,#{volume, pitch, bus, min_distance,
   max_distance, rolloff, max_same, doppler, send, group})`,
   `set_audio_lowpass(hz[,fade])`.
-  Audio since the 2026-12-08 pull (Flint #2067–#2102; Float uses none of it
-  yet): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
+  Audio since the 2026-12-08 pull (Flint #2067–#2102; `music.rhai` uses
+  `play_audio`/`stop_audio` and the faded `set_bus_volume` (#20),
+  `water_ambience.rhai` the air duck (#19) and the sfx bus's
+  `set_bus_echo`/`set_bus_reverb` (#23)): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
   `audio_source` (#2069; `audio_source.rolloff` too); `play_sound_on(entity,
   name[,opts])` hangs a sound on an entity and `set_sound_position(handle,
   x,y,z)` moves one (#2075, with Doppler); `set_bus_volume(bus, v[,fade])`,
@@ -130,21 +132,58 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   phase in f32 in the shader.
 - The raft is a plain transform-driven entity (no Rapier body needed); its
   buoyancy is `scripts/raft.rhai` sampling `ocean_height` at 5 points.
-- Audio routes through two Kira mixer buses — `music` and `sfx` — both
-  children of the main track (the master lowpass applies to both).
-  `audio_source.bus = "music"` opts a source in (default `sfx`; the four
-  `music_*` beds are tagged in the scene); Float's one-shots all play on
-  sfx (the options map takes `bus`, but no script passes it). Bus
+- Audio routes through three Kira mixer buses: `music` and `sfx`, children
+  of the main track, and `air` under `sfx` (#19). The master low-pass
+  colours all of them on purpose (the proximity darkening and the dunk's
+  400 Hz muffle are whole-mix). `audio_source.bus` picks one (default
+  `sfx`): the four `music_*` beds are on `music`, and the
+  `wind_ambience`, `rain_ambience` and `storm_howl` beds are on `air`. So
+  are the one-shots heard through the air: thunder (`weather.rhai`), the
+  birds' cries and the whale's boom, via the options map's `bus: "air"`.
+  Water and raft sounds (slaps, washes, fizz, the ocean bed, dunks,
+  creaks, the visitor) stay on `sfx`. `air` is declared in
+  `scenes/float.scene.toml` (`[audio.buses.air]`, Flint #2078), NOT
+  `flint.toml`, because `tools/package.py` ships the scene but not
+  `flint.toml`. A new scene that runs these scripts needs the table too
+  (`flint check` says `unknown-bus`). `bus_level("air")` meters the bus's
+  own output, before `sfx`'s scale: under `--sfx-volume 0` it still reads
+  the storm (0.68 rms peak) while `sfx` and the master read 0.002. Bus
   gain multiplies UNDER per-sound volumes, so script fades keep working.
+  `music.rhai` OWNS the music bus's game volume (#20): the swell/ebb gate
+  times the storm and dead-calm ducks, sent once per change as a mixer
+  fade (`set_bus_volume("music", v, secs)`, dB-even); the beds' own
+  `volume` is only `master_volume` x their time-of-day weight. Nothing
+  else may `set_bus_volume("music", ..)`.
   `flint-player --music-volume X --sfx-volume Y` (also on `flint play`)
   scale their bus for the WHOLE run, under every volume a script sets
   (Flint #2071 — before, only where the bus started); `--mute` silences the
   main track while sounds still play.
-- Float's looping `audio_source` COMPONENT sources (`music_*`, `wash_*`,
-  beds) are `autoplay = true` at volume 0 and scripts only fade them. That
-  is Float's choice, no longer the engine's limit: since Flint #2069
-  `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop a
-  source (`autoplay = false` waits for `play_audio`). A placed (spatial)
+  The sfx bus has two spaces (#23), declared in the scene's
+  `[audio.buses.sfx]` (`echo` 0.22 s / feedback 0.3, `reverb` feedback
+  0.9 / damping 0.15) and silent until `water_ambience.rhai` turns one up:
+  the echo at `drunk_echo` × a drunk tear's published `mix` (the ghost,
+  heard), the reverb at `calm_reverb` × the dead calm's `calm` (F3 "Water
+  ambience" sliders; 0 = dry). A `reverb`/`echo` table that leaves out
+  `mix` STARTS AT 0.3 (Flint's `SPACE_MIX`), so the scene says `mix = 0`.
+  No reader returns a bus's echo/reverb mix (nor does the F3 Audio panel):
+  check "dry outside the event" by diffing `--sound-out` WAVs against a
+  run without the script (same `--seed`): at #23 they were sample-identical
+  outside each event. Everything on sfx is in both, `air` (#19) included,
+  so a bird's cry during a drunk tear echoes too.
+- Float's looping `audio_source` COMPONENT beds (`wash_*`, ocean/wind/
+  rain/storm beds) are `autoplay = true` at volume 0 and scripts only fade
+  them. That is Float's choice, no longer the engine's limit: since Flint
+  #2069 `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop a
+  source (`autoplay = false` waits for `play_audio`). The four `music_*`
+  beds use it (#20): `autoplay = false`, each swell `play_audio`s its beds
+  from the top of the file, a bed is `stop_audio`ed when the ebb's fade
+  reaches the bus floor (0.03, −30 dB — a dB-even fade to 0 is silent for
+  its last third) or its weight reaches 0. GOTCHA: a volume written only
+  when it moves `> 0.002` can strand a fading bed at up to 0.002, above the
+  mixer's `SILENT_VOLUME` (0.001), so it is never culled and plays on
+  unheard — measured on the old music ebb (0.0013, −47 dB); write a final 0
+  (music.rhai does; the weather/wash beds still use the bare threshold).
+  A placed (spatial)
   loop held at volume 0 is paused by the mixer and resumes in place
   (`sync.rs` `cull_inaudible`). One-shots: `play_sound` /
   `play_sound_at` play cached files fire-and-forget. 25 m is only
@@ -190,7 +229,8 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
 M0 scaffold ✅ → M1 ocean core ✅ → M2 raft buoyancy + first person ✅ →
 M3 sky/time-of-day ✅ → M4 legs + refraction/turbidity ✅ → M5 audio ✅ →
 M7 music wiring ✅ (`scripts/music.rhai` crossfades 4 TOD beds with a
-swell/ebb gate; `audio/music_*.ogg` are placeholders until the ElevenLabs
+swell/ebb gate on the music bus; each swell starts its bed from the top,
+#20; `audio/music_*.ogg` are placeholders until the ElevenLabs
 tracks from `specs/elevenlabs_audio_prompts.md` are generated; the
 day-length ramp gets an intro stretch counterweight — the music hour
 lerps from scene start to `intro_sync_hour` of `intro_sync_day`, so the
@@ -255,7 +295,10 @@ the smoothed raft. (1) `raft_audio.rhai` — per-edge slap detection: a
 zero-crossing of the water over the log underside, intensity = relative
 approach speed via `ocean_velocity_y`, mapped to lap/soft → med → hard
 asset tiers, per-edge refractories (no global cooldown), drip tails,
-polyphony cap, leg splashes at the seat point. Crest passage is the
+polyphony cap (`max_voices`: slaps, runoffs and settles play in the
+`slap` group and the gate counts `playing_sounds(#{ group: "slap" })`
+plus this frame's starts, since the account is as the frame BEGAN — #22;
+it was a 1.2 s decay guess), leg splashes at the seat point. Crest passage is the
 mirror pair: the downward zero-crossing (surface dropping off the logs)
 plays a `runoff_*` breach and ARMS the edge; armed re-contact inside
 `land_window` plays a `settle_*` at the lowered `land_v_min` — needed
@@ -358,10 +401,20 @@ one-shot (consume-and-reset) or a short `day_length_sec`. Whale-pattern
 scheduling (window entry schedules, scrub-out cancels pending,
 storm-shy `state > 2.5`); an ACTIVE visit always completes on real
 seconds. raft2 is scene-declared parked at (-80,-50,-80) — there's no
-3D-model hide and `spawn_entity` attaches no mesh. Faint spatial
-laps/creaks reuse `lap_*`/`creak_*`, placed at the default 25 m reach
-(only asked for inside 30 m; a `max_distance` option would carry them
-further — see #16).
+3D-model hide and `spawn_entity` attaches no mesh. Its voice (#16): a
+wash bed, raft2's own `audio_source` (`wash_loop_2` at pitch 0.88, so
+it doesn't sound like your own washes; autoplay loop at volume 0,
+paused while silent, and the engine moves it with raft2).
+`raft_visitor.rhai` fades it to `bed_volume` × local water activity
+(floor 30%). The laps and creaks (`lap_*`/`creak_*`) are `play_sound_at`
+one-shots given that same reach through the options map: raft2's
+`min_distance`/`max_distance` = 2/150 m, rolloff 2 (the component
+default; list `audio_source.rolloff`, Flint #2069, and the one-shots
+follow it). That's −52 dB at the 140 m spawn and −0.7 dB at the hold, so the
+voice comes out of the haze with the raft, and at the hold the volumes
+set the level. A lap there is ≈ the ocean bed's level and 8 dB under
+your softest lap (measured, PR #27). Before this it took the default 1–25 m reach: −30 dB
+at the hold, ~20 dB under the bed, never heard.
 F3 Visitor panel (schema lines in `schemas/components/raft_visitor.toml`,
 Flint #744): phase/day status line + "Visit now" button
 (writes the `trigger_visit` one-shot; the script publishes `phase`/
@@ -465,9 +518,16 @@ HOLDS between: a dead script leaves it as it was), publishes
 scheduling while `submerged > 0.01` (envelope keeps ticking; sticky drunk
 FX ride through). water_ambience.rhai owns
 the audio: lowpass = `min(proximity·lp_scale, 400 Hz muffle)` (min, not
-multiply — a drunk tear and a dunk must not stack sub-audible), wind/fizz
-duck 80% / washes 50% at their write sites (ocean bed stays — bodily
-rumble), `dunk_in_*`/`dunk_out_*` one-shots on 0.65↑/0.35↓ crossings with
+multiply — a drunk tear and a dunk must not stack sub-audible); the
+whole `air` bus (wind, rain, howl, thunder, birds, whale) ducks in ONE
+call, `set_bus_volume("air", air_under, 0.05)` on the 0.65↑ crossing
+and `set_bus_volume("air", 1.0, 0.15)` on 0.35↓ (the mixer runs the fade;
+no refractory, so the bus always ends where the head is; water_ambience
+is the bus's only writer; `air_under` = 0.2 in its component, measured
+exactly 0.20× under water in a storm, PR for #19). Fizz still ducks 80%
+and the washes 50% at their write sites; they are water, on `sfx`. The
+ocean bed stays (bodily rumble). `dunk_in_*`/`dunk_out_*` one-shots on
+0.65↑/0.35↓ crossings with
 a shared 0.8 s refractory + drip tail (thresholds independent of the
 visual hysteresis). Debug: `seat.force_submerge_s` one-shot fakes 0.4 m
 for N seconds (`flint render --script-time 3` on a scene copy with it
@@ -580,6 +640,32 @@ a different fps takes a different number of draws per second, so weather gusts
 (which reshape the spectrum) can still put its swell/dunk timing off the final
 run's. Shoot generously and trim. Narrow an event's window to pin its timing (the whale shot does).
 
+The films have their sound (#17). A filmed take passes `--sound-out
+<shot>/sound.wav` (with `--frame-step` the mixer runs on the game clock with
+no device, Flint #2067). The WAV starts at game time 0, and frame `f_0001` is
+the shot's t0, so a clip from game time `s` cuts the WAV at `s`. It ends where
+the take's LAST frame begins, so that frame has no sound under it
+(`frames_heard`; the hero uses only those). The same shot filmed twice gives
+byte-identical sound (and frames). A probe flashing the frame and playing a
+click on the same frame lands within 0.2 ms in the master mp4. The ears are
+the camera: the seat's eye, or the camera boat for external views. Every
+shot keeps that (see `shots.py`'s docstring); `sound=False` would film one
+silent. The external seat copy also stops publishing `seat.submerged`, or an
+unseen dunk would muffle a dry picture. Previews and stills pass `--mute`;
+filmed takes keep `--music-volume 0` while `audio/music_*.ogg` are
+placeholders (`cap.py --music` films them). GOTCHA: kira CLAMPS its output at
+±1.0 (`renderer.rs`), so a mix over full scale is flat-topped in the WAV, as
+it is at the speakers, and no gain afterwards mends it. `tools/showcase/sound.py`
+counts those samples (`CLIPPED` in the take's line). The cure is less on the
+sfx bus for that take (`sfx_volume`; bus gain sits under every script
+volume, so the balance holds). The storm's thunder reaches +4.4 dB at the
+game's own level, so it films at 0.5. `sound.json` holds each take's peak,
+RMS and the trim that keeps the filmed span ≤ −1 dB. `encode.py` puts AAC
+128 kb/s under every clip, an equal-power `acrossfade` under each `xfade`,
+and fades at clip ends except the hero's loop point, which is continuous. It
+keeps the game's level by default (about −34 LUFS, the storm −18); `--lufs
+-23` brings each clip to a loudness capped by its peak.
+
 ## Soundscape playtest (playtests/)
 
 `playtest.bat` (or `flint playtest scenes/float.scene.toml --strict
@@ -590,13 +676,19 @@ asks the mixer what it did (`playing_sounds`, `sounds_started`,
 `audio_volume`): the title's bird flyby chirps; `weather.strike_now`'s
 thunder lands 0.44-1.18 s after the flash (a near strike, 150-400 m at
 340 m/s); a snapped storm brings up `rain_ambience`/`storm_howl` and puts
-the four music beds at a fifth, and they come back after; six
-`seat.force_submerge_s` dunks each start a `dunk_in_*`, duck the wind, and
-end with a `dunk_out_*` and a drip; `dead_calm.trigger_calm` takes the beds
-and washes below a quarter; `raft_visitor.trigger_visit` is heard once
-near (~80 s); the whale's `breach_splash` comes at day 1's real dusk
-(~135 s; the test puts the title away at 1 s through `title.enabled`); and
-at the end exactly the 13 audio_sources play and nothing else loops.
+`bus_volume("music")` at a fifth (music.rhai owns that bus, #20; the day
+bed plays on under it), and it comes back after; six
+`seat.force_submerge_s` dunks each start a `dunk_in_*`, duck the `air` bus
+to `air_under` (#19) and bring it back, and end with a `dunk_out_*` and a
+drip; `dead_calm.trigger_calm` takes the beds and washes below a quarter;
+`raft_visitor.trigger_visit` is heard once near (~80 s) and raft2's own
+wash loop is up while it holds (#16); the whale's `breach_splash` comes at
+day 1's real dusk (~135 s; the test puts the title away at 1 s through
+`title.enabled`); and at the end the 10 bed/wash sources (raft2's among
+them) play, one music bed (two while they cross; music.rhai stops the
+others), and no script loop. A stopped source's `audio_volume()` reads −1,
+so "measured yet?" is a flag, never a negative sentinel (a summed −1 once
+let every storm reading re-latch at the run's end).
 Sounds are told apart by their `owner` (the visitor's laps from
 raft_audio's). `--strict` fails a sound a script names that is no file.
 Fixture choices, each a field only one script reads: `music.ebb_seconds =
@@ -606,8 +698,8 @@ on its own about ten times a run, so each forced dunk waits for a dry eye.
 Headless loads no models: `bone_probe` reads unit and seat_camera.rhai
 takes the legacy eye path (equal to the bone at bind pose), so no
 `--render` is needed. Each check's numbers are in the report's `log`
-(`--report x.json`). A new sound feature adds an assertion here (#18 lists
-#16, #19 and #20). Proven by mutation: renaming either `dunk_in` file,
+(`--report x.json`). A new sound feature adds an assertion here (#16, #19
+and #20 have theirs; 50 assertion places). Proven by mutation: renaming either `dunk_in` file,
 commenting out the thunder's `play_sound`, and removing music.rhai's storm
 duck each fail it.
 

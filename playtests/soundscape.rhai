@@ -10,13 +10,13 @@
 //    1 s    the title is put away (day 0 runs out at ~34 s, day 1 begins)
 //    3 s    raft_visitor.trigger_visit               ~90 s later: its laps and creaks
 //    6 s    weather.strike_now                       thunder after the light, at dist/340 s
-//   20 s    weather storm, snapped                   rain + howl up, the music to a fifth
-//   30 s    weather back to scattered, snapped       the music returns
-//   34 s    seat.force_submerge_s, six times         dunk in, the wind falls; dunk out, a drip
+//   20 s    weather storm, snapped                   rain + howl up, the music bus to a fifth
+//   30 s    weather back to scattered, snapped       the music bus returns
+//   34 s    seat.force_submerge_s, six times         dunk in, the air bus ducks; dunk out, a drip
 //  ~56 s    dead_calm.trigger_calm, after the dunks  the beds and the washes fall away
 //  +24 s    dead_calm.end_now
 //  ~125 s   day 1's dusk                             the whale's breach_splash
-//  160 s    the end                                  the 13 sources, and nothing else looping
+//  160 s    the end                                  the 10 beds and the hour's music, no other loop
 //
 // The run also needs the report clean: run it with --strict, and a sound a
 // script names that is no file fails it (the backtick names
@@ -32,7 +32,15 @@
 //
 // Fixture choices, each a field only one script reads:
 //   - music.ebb_seconds = 0: the score's swell/ebb gate is a random timer; held
-//     open, the storm's duck is the only thing moving the beds.
+//     open, the storm's duck is the only thing moving the music bus.
+//
+// Since #20 music.rhai owns the music bus's volume (the gate times the storm
+// and calm ducks, as a mixer fade) and plays only the beds of the hour, so
+// the duck is read off bus_volume("music"), not the beds. Since #19 the wind,
+// rain and howl beds, thunder, the birds and the whale's boom are on the
+// `air` bus, which water_ambience.rhai ducks under water: the dunk reads
+// bus_volume("air"). A stopped source's audio_volume() reads -1, so every
+// "measured yet?" below is a flag in `fired`, never a negative sentinel.
 //   - weather forced to state 1 (scattered, where the scene starts; not
 //     snapped, so the opening sea builds as in play), so the Markov drift
 //     can't bring a storm mid-check. The storm and the clear after it ARE
@@ -63,9 +71,10 @@ let thunder_at = -1.0;
 let thunder_count = 0;
 
 // storm
-let music_before = -1.0;
+let music_before = -1.0;    // bus_volume("music")
 let music_storm = -1.0;
 let music_after = -1.0;
+let day_bed_storm = false;  // the day bed still plays under the storm
 let rain_before = -1.0;
 let rain_storm = -1.0;
 let howl_before = -1.0;
@@ -78,8 +87,9 @@ let last_dunk_sound = -10.0;
 let dunk_in_at = [];
 let dunk_out_at = [];
 let drip_at = [];
-let wind_before = [];
-let wind_under = [];
+let air_before = [];      // bus_volume("air") as each dunk is forced
+let air_under = [];       // and at its bottom
+let air_after = [];       // and a second after it surfaced
 
 // calm
 let beds_before = -1.0;
@@ -92,16 +102,13 @@ let calm_peak = 0.0;
 let bird_at = -1.0;
 let visitor_at = -1.0;
 let visitor_sounds = 0;
+let visitor_voice = 0.0;  // raft2's own wash loop at its loudest while it holds (#16)
 let whale_at = -1.0;
 
 fn vol(name) {
     let e = get_entity(name);
     if e < 0 { return -1.0; }
     audio_volume(e)
-}
-
-fn music_sum() {
-    vol("music_day") + vol("music_dusk") + vol("music_night") + vol("music_deep")
 }
 
 fn washes_sum() {
@@ -185,8 +192,9 @@ fn on_update() {
     }
 
     // Storm: steady beds a moment before, then five seconds into it.
-    if t >= t_storm - 0.5 && music_before < 0.0 {
-        music_before = music_sum();
+    if t >= t_storm - 0.5 && !fired.contains("storm_before") {
+        fired.storm_before = true;
+        music_before = bus_volume("music");
         rain_before = vol("rain_ambience");
         howl_before = vol("storm_howl");
     }
@@ -195,8 +203,10 @@ fn on_update() {
         set_field(wx, "weather", "forced_state", 4.0);
         set_field(wx, "weather", "snap", true);
     }
-    if t >= t_storm + 5.0 && music_storm < 0.0 {
-        music_storm = music_sum();
+    if t >= t_storm + 5.0 && !fired.contains("storm_during") {
+        fired.storm_during = true;
+        music_storm = bus_volume("music");
+        day_bed_storm = playing_sounds(#{ kind: "source", name: "audio/music_day.ogg" }).len() > 0;
         rain_storm = vol("rain_ambience");
         howl_storm = vol("storm_howl");
     }
@@ -205,7 +215,10 @@ fn on_update() {
         set_field(wx, "weather", "forced_state", 1.0);
         set_field(wx, "weather", "snap", true);
     }
-    if t >= t_clear + 2.0 && music_after < 0.0 { music_after = music_sum(); }
+    if t >= t_clear + 2.0 && !fired.contains("storm_after") {
+        fired.storm_after = true;
+        music_after = bus_volume("music");
+    }
 
     // Dunks: the sea buries the eye on its own now and then (about ten
     // times in this run), so each forced dunk waits for a dry eye: out of
@@ -218,13 +231,28 @@ fn on_update() {
     if i < dunks && t >= t_dunk0 + dunk_every * i && t - dry_since >= 1.0
         && t - last_dunk_sound >= 1.0 {
         dunk_at.push(t);
-        wind_before.push(vol("wind_ambience"));
-        wind_under.push(-1.0);
+        air_before.push(bus_volume("air"));
+        air_under.push(-1.0);
+        air_after.push(-1.0);
         set_field(seat, "seat", "force_submerge_s", 1.0);
     }
-    let j = dunk_at.len() - 1;
-    if j >= 0 && wind_under[j] < 0.0 && t >= dunk_at[j] + 0.6 {
-        wind_under[j] = vol("wind_ambience");
+    for j in 0..dunk_at.len() {
+        if !fired.contains(`under_${j}`) && t >= dunk_at[j] + 0.6 {
+            fired[`under_${j}`] = true;
+            air_under[j] = bus_volume("air");
+        }
+        if !fired.contains(`after_${j}`) && t >= dunk_at[j] + 2.0 {
+            fired[`after_${j}`] = true;
+            air_after[j] = bus_volume("air");
+        }
+    }
+
+    // The visitor's own voice: raft_visitor.rhai fades raft2's audio_source
+    // up as it nears (#16).
+    let raft2 = get_entity("raft2");
+    if raft2 >= 0 && get_field(visitor, "raft_visitor", "phase") == 2.0 {
+        let v = audio_volume(raft2);
+        if v > visitor_voice { visitor_voice = v; }
     }
 
     // Dead calm, once the dunks are done
@@ -237,7 +265,8 @@ fn on_update() {
     }
     let c = get_field(calm, "dead_calm", "calm");
     if c != () && c > calm_peak { calm_peak = c; }
-    if fired.contains("calm") && t >= t_calm + 15.0 && beds_calm < 0.0 {
+    if fired.contains("calm") && t >= t_calm + 15.0 && !fired.contains("calm_read") {
+        fired.calm_read = true;
         beds_calm = vol("ocean_ambience") + vol("wind_ambience");
         washes_calm = washes_sum();
     }
@@ -279,14 +308,16 @@ fn on_update() {
     test_log("rain_storm", rain_storm);
     test_log("howl_before", howl_before);
     test_log("howl_storm", howl_storm);
-    test_assert(music_before > 0.05,
-        `the day bed is playing before the storm (the four music beds sum to ${music_before})`);
+    test_log("day_bed_under_storm", day_bed_storm);
+    test_assert(music_before > 0.9,
+        `the music bus is open before the storm (bus_volume("music") = ${music_before})`);
     let ratio = if music_before > 0.0 { music_storm / music_before } else { -1.0 };
     test_log("music_storm_ratio", ratio);
     test_assert(ratio > 0.18 && ratio < 0.22,
-        `in a storm the music falls to a fifth of what it was (${music_before} -> ${music_storm}, x${ratio})`);
+        `in a storm the music bus falls to a fifth of what it was (${music_before} -> ${music_storm}, x${ratio})`);
+    test_assert(day_bed_storm, "the day bed keeps playing under the storm, ducked, not stopped");
     test_assert(abs(music_after - music_before) < 0.01,
-        `the music comes back when the storm is let go (${music_before} before, ${music_after} after)`);
+        `the music bus comes back when the storm is let go (${music_before} before, ${music_after} after)`);
     test_assert(rain_storm > rain_before + 0.3,
         `the rain bed rises in a storm (${rain_before} -> ${rain_storm})`);
     test_assert(howl_storm > howl_before + 0.2,
@@ -296,8 +327,9 @@ fn on_update() {
     test_log("dunk_in_s", dunk_in_at);
     test_log("dunk_out_s", dunk_out_at);
     test_log("drip_s", drip_at);
-    test_log("wind_before", wind_before);
-    test_log("wind_under", wind_under);
+    test_log("air_before", air_before);
+    test_log("air_under", air_under);
+    test_log("air_after", air_after);
     test_log("dunk_in_1", sounds_started("audio/dunk_in_1.ogg"));
     test_log("dunk_in_2", sounds_started("audio/dunk_in_2.ogg"));
     test_log("dunk_out_1", sounds_started("audio/dunk_out_1.ogg"));
@@ -320,8 +352,10 @@ fn on_update() {
             test_assert(drip >= 0.0,
                 `dunk ${k + 1}'s dunk_out at ${dout} s has its drip tail just after (drips at ${drip_at})`);
         }
-        test_assert(wind_under[k] >= 0.0 && wind_under[k] < 0.3 * wind_before[k],
-            `dunk ${k + 1} ducks the wind (${wind_before[k]} -> ${wind_under[k]})`);
+        test_assert(air_under[k] >= 0.0 && air_under[k] < 0.3 * air_before[k],
+            `dunk ${k + 1} ducks the air bus (${air_before[k]} -> ${air_under[k]})`);
+        test_assert(air_after[k] > 0.95,
+            `dunk ${k + 1}'s air bus is back up after it surfaces (${air_after[k]})`);
     }
 
     // Dead calm: the beds and the washes fall away.
@@ -339,25 +373,36 @@ fn on_update() {
     // The visitor and the whale.
     test_log("visitor_first_s", visitor_at);
     test_log("visitor_sounds", visitor_sounds);
+    test_log("visitor_voice_peak", visitor_voice);
+    test_assert(visitor_voice > 0.05,
+        `the visitor's own wash loop is up while it holds 18 m off (peak audio_volume ${visitor_voice})`);
     test_assert(visitor_at > 3.0,
         `the visiting raft is heard once it is near (no lap_* or creak_* from it by ${t} s)`);
     test_log("whale_splash_s", whale_at);
     test_assert(whale_at > 0.0,
         `the whale breaches at day 1's dusk and its splash is heard (none by ${t} s, hour ${get_field(tod, "time_of_day", "time_hours")})`);
 
-    // At the end: the thirteen beds and loops the scene places, and no loop a
-    // script started and lost.
+    // At the end: the ten beds the scene keeps running (raft2's voice, #16,
+    // among them), the music of the
+    // hour (one bed, two while they cross; music.rhai stops the rest, #20),
+    // and no loop a script started and lost.
     let sources = [];
-    for s in playing_sounds(#{ kind: "source" }) { sources.push(s.name); }
+    let music = [];
+    for s in playing_sounds(#{ kind: "source" }) {
+        if s.name.starts_with("audio/music_") { music.push(s.name); } else { sources.push(s.name); }
+    }
     sources.sort();
     let stray = [];
     for s in playing_sounds(#{ kind: "all", looping: true }) {
         if s.kind != "source" { stray.push(`${s.kind} ${s.name}`); }
     }
     test_log("sources_at_end", sources);
+    test_log("music_at_end", music);
     test_log("stray_loops", stray);
-    test_assert(sources.len() == 13,
-        `the 13 audio_sources are all still playing at the end (${sources.len()}: ${sources})`);
+    test_assert(sources.len() == 10,
+        `the 10 bed and wash sources (raft2's among them) still play at the end (${sources.len()}: ${sources})`);
+    test_assert(music.len() >= 1 && music.len() <= 2,
+        `one music bed plays at the end, two while they cross (${music})`);
     test_assert(stray.len() == 0, `no sound but the sources is looping at the end (${stray})`);
     test_log("sounds_started", sounds_started());
     test_pass();

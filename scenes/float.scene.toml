@@ -21,6 +21,27 @@ version = "0.1"
 description = "First-person raft on an endless stylized ocean"
 input_config = "config/input.toml"
 
+# The sfx bus's two spaces (#23), both silent until water_ambience.rhai
+# turns one up: the echo during a drunk tear (the ghost, heard), the reverb
+# through a dead calm (the few sounds left ring over the glass). Only the
+# room is set here; the script sets how much of it you hear. `mix = 0` must
+# be said: a table that leaves it out starts at 0.3 (Flint's SPACE_MIX), and
+# the whole game would ring. Declared in the scene, not flint.toml, because
+# the itch.io build ships the scene but not flint.toml.
+[audio.buses.sfx]
+echo = { time = 0.22, feedback = 0.3, mix = 0.0 }
+reverb = { feedback = 0.9, damping = 0.15, mix = 0.0 }
+
+# The air (#19): everything heard through the air rather than the water or
+# the raft (the wind, rain and storm-howl beds, thunder, the birds' cries,
+# the whale's boom) plays on this bus, under sfx, so --sfx-volume still
+# covers it. water_ambience.rhai ducks it in one call when a swell buries
+# the eye. It's declared here, not in flint.toml, because the itch.io build
+# (tools/package.py) ships the scene but not flint.toml, and a bus that
+# exists only in flint.toml would be missing there, and the duck with it.
+[audio.buses.air]
+parent = "sfx"
+
 [post_process]
 bloom_enabled = true
 bloom_intensity = 0.06
@@ -250,6 +271,7 @@ autoplay = true
 
 [entities.rain_ambience]
 [entities.rain_ambience.audio_source]
+bus = "air"
 file = "audio/rain_loop.ogg"
 loop = true
 autoplay = true
@@ -258,6 +280,7 @@ volume = 0.0
 
 [entities.storm_howl]
 [entities.storm_howl.audio_source]
+bus = "air"
 file = "audio/storm_howl.ogg"
 loop = true
 autoplay = true
@@ -370,6 +393,7 @@ loop = true
 autoplay = true
 spatial = false
 volume = 0.3
+bus = "air"
 
 # ── Near-field water: wash loops ride the raft edges (positioned every
 #    frame by water_ambience.rhai; volumes follow local water activity).
@@ -457,6 +481,9 @@ bed_energy_ref = 3.0
 bed_slew_s = 5.0
 lowpass_near_hz = 2500.0
 lowpass_dist = 1.2
+drunk_echo = 0.25
+calm_reverb = 0.3
+air_under = 0.2
 [entities.water_ambience.script]
 source = "water_ambience.rhai"
 
@@ -490,15 +517,16 @@ debug_log = false
 source = "raft_audio.rhai"
 
 # ── Music (M7): four time-of-day beds crossfaded by music.rhai. The
-#    sources keep autoplay = true and start at volume 0 — the script
-#    only fades them (its choice since Flint #2069 added
-#    play_audio/stop_audio; before, it was the engine's limit). ──
+#    sources are autoplay = false: each swell starts its bed from the
+#    top of the file with play_audio and the ebb stops it (Float #20,
+#    Flint #2069). Their volume is only the time-of-day weight; the
+#    swell gate and the storm/calm ducks are the music BUS's level. ──
 
 [entities.music_day]
 [entities.music_day.audio_source]
 file = "audio/music_day.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -507,7 +535,7 @@ bus = "music"
 [entities.music_dusk.audio_source]
 file = "audio/music_dusk.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -516,7 +544,7 @@ bus = "music"
 [entities.music_night.audio_source]
 file = "audio/music_night.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -525,7 +553,7 @@ bus = "music"
 [entities.music_deep.audio_source]
 file = "audio/music_deep.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -704,6 +732,22 @@ asset = "bird"
 position = [-80.0, -50.0, -80.0]   # own parking spot: not whale [0,-40,130], not birds y=-60
 [entities.raft2.model]
 asset = "raft2"
+# Its voice (#16): water working along an older hull. The engine moves
+# the source with raft2; raft_visitor.rhai fades `volume` (0 while it's
+# parked: a silent loop is paused for free) and gives its laps and creaks
+# this same reach. 150 m is just past the 140 m spawn, so it arrives out
+# of the haze with the raft: -52 dB at the spawn, -9 at 60 m, -0.7 at
+# the 18 m hold (the engine's rolloff 2). A lower pitch than the
+# player's own wash_* loops keeps the two apart.
+[entities.raft2.audio_source]
+file = "audio/wash_loop_2.ogg"
+loop = true
+autoplay = true
+spatial = true
+volume = 0.0
+pitch = 0.88
+min_distance = 2.0
+max_distance = 150.0
 
 [entities.raft_visitor]
 [entities.raft_visitor.raft_visitor]
@@ -724,9 +768,10 @@ wander_amp_m = 2.0
 draft = 0.10            # a touch lower than the player's 0.08 — waterlogged
 heave_response = 2.6    # lazier than the player raft (3.0/3.5)
 angular_response = 3.0
-lap_volume = 0.25
+lap_volume = 0.12       # #16: at the hold ~ the ocean bed's level, 5 dB under your softest lap
 lap_min_gap_s = 2.5
-creak_volume = 0.18
+creak_volume = 0.10
+bed_volume = 0.4        # raft2's wash bed at full water activity (floor 30%)
 trigger_visit = -1.0    # debug one-shot: set >= 0.5 to fire a visit now
 debug_log = false
 phase = 0.0             # published by the script — F3 Visitor panel status
