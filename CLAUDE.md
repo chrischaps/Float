@@ -27,7 +27,7 @@ reference/    Visual reference images (water/, raft/)
 ## Build & run
 
 ```
-build.bat                 # cargo build --release in engine/ (flint, flint-player)
+build.bat                 # flint build --release in engine/ (flint, flint-player)
 play.bat [scene]          # run scenes/float.scene.toml (default)
 play_sfx_only.bat [scene] # same, music bus muted (--music-volume 0)
 render.bat                # headless PNG snapshots into snapshots/
@@ -47,6 +47,18 @@ scene + scripts and fails on any asset they name but that didn't ship
 this matters because missing one-shots fail silently at runtime.
 
 Schemas are layered: `--schemas engine\schemas --schemas schemas` (game wins).
+`flint.toml` (Flint #1338) marks the project root and carries that list, the
+main scene and the input layer, so flint commands need no `--schemas`. Its
+`[packages]` lists the six standard packages Float uses (animation, audio,
+ocean, particles, reality, rig; `flint package used` finds them) and sets the
+other sixteen standard ones `= false`, so `flint build` makes a player and CLI
+with the kernel, those six and `debug-hud` (F3) only. A new kind of thing in a
+scene or script (a collider, a sprite component, another post style) may
+belong to a package left out: `flint check .` names it (`unlisted-package`),
+and the fix is deleting its `= false` line and rerunning `build.bat`.
+`build.bat` bootstraps a `flint` that knows `build` on the first run (cargo,
+inside `engine\`, no packages, options `sound,gamepad,dialogs`), then calls
+it. `flint package list --built` says what the binary in hand carries.
 
 ## Engine subtree workflow
 
@@ -459,18 +471,19 @@ Polish backlog: real M6/M8 + weather SFX from
 `specs/elevenlabs_audio_prompts.md`; the palm is still a sharp-edged box
 (reads as a card in close-up); live playtest of the scoot with the
 new passive-arm ride.
-Engine: `engine/` tracks Flint `main` (last pull 2026-11-21, Flint
-`3772abca`) plus one local fix not yet upstream: `stylize/reality.rs` keys
-each reality style's uniform bind group by its own pass label (all five
-shared one cache key, so the first reality style drawn lent its uniforms
-to the rest — underwater during a drunk tear drew nothing; test
-`render_reality_cli`). Engine tests:
+Engine: `engine/` is Flint `main` exactly (last pull 2026-12-03, Flint
+`025f8843`, Float #13). The local fix Float carried (each reality style's
+uniform bind group keyed by its own pass label — underwater during a drunk
+tear drew nothing) went upstream as Flint #1538, and the reality styles
+now live in the `reality` package. Engine tests:
 `cargo test --release --workspace --exclude flint-android --no-fail-fast
 --features flint-player/trace` (the Android crate only compiles for
 Android; without `--no-fail-fast` cargo stops at the first red binary;
 without the `trace` feature flint-player's #1096 `scope_coverage_tests`
 don't compile in release — `profile::with_rings` exists only under
-`debug_assertions` or `trace`). Flint's CI does NOT run the workspace
+`debug_assertions` or `trace`). The suite rebuilds `engine\target\release\flint.exe` with EVERY
+package (`flint package list --built` → every one): run `build.bat` after it to
+get the slim pair back. Flint's CI does NOT run the workspace
 suite (only checks and targeted test binaries), so "CI green" upstream
 doesn't clear it. Expected red INSIDE this subtree at 3772abca (17 of
 4847; none touches code Float runs): the examples layer (`fixture_scenes_cli`
