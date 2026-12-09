@@ -115,11 +115,22 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   phase in f32 in the shader.
 - The raft is a plain transform-driven entity (no Rapier body needed); its
   buoyancy is `scripts/raft.rhai` sampling `ocean_height` at 5 points.
-- Audio routes through two Kira mixer buses — `music` and `sfx` — both
-  children of the main track (the master lowpass applies to both).
-  `audio_source.bus = "music"` opts a source in (default `sfx`; the four
-  `music_*` beds are tagged in the scene); Float's one-shots all play on
-  sfx (the options map takes `bus`, but no script passes it). Bus
+- Audio routes through three Kira mixer buses: `music` and `sfx`, children
+  of the main track, and `air` under `sfx` (#19). The master low-pass
+  colours all of them on purpose (the proximity darkening and the dunk's
+  400 Hz muffle are whole-mix). `audio_source.bus` picks one (default
+  `sfx`): the four `music_*` beds are on `music`, and the
+  `wind_ambience`, `rain_ambience` and `storm_howl` beds are on `air`. So
+  are the one-shots heard through the air: thunder (`weather.rhai`), the
+  birds' cries and the whale's boom, via the options map's `bus: "air"`.
+  Water and raft sounds (slaps, washes, fizz, the ocean bed, dunks,
+  creaks, the visitor) stay on `sfx`. `air` is declared in
+  `scenes/float.scene.toml` (`[audio.buses.air]`, Flint #2078), NOT
+  `flint.toml`, because `tools/package.py` ships the scene but not
+  `flint.toml`. A new scene that runs these scripts needs the table too
+  (`flint check` says `unknown-bus`). `bus_level("air")` meters the bus's
+  own output, before `sfx`'s scale: under `--sfx-volume 0` it still reads
+  the storm (0.68 rms peak) while `sfx` and the master read 0.002. Bus
   gain multiplies UNDER per-sound volumes, so script fades keep working.
   `flint-player --music-volume X --sfx-volume Y` (also on `flint play`)
   scale their bus for the WHOLE run, under every volume a script sets
@@ -460,9 +471,16 @@ HOLDS between: a dead script leaves it as it was), publishes
 scheduling while `submerged > 0.01` (envelope keeps ticking; sticky drunk
 FX ride through). water_ambience.rhai owns
 the audio: lowpass = `min(proximity·lp_scale, 400 Hz muffle)` (min, not
-multiply — a drunk tear and a dunk must not stack sub-audible), wind/fizz
-duck 80% / washes 50% at their write sites (ocean bed stays — bodily
-rumble), `dunk_in_*`/`dunk_out_*` one-shots on 0.65↑/0.35↓ crossings with
+multiply — a drunk tear and a dunk must not stack sub-audible); the
+whole `air` bus (wind, rain, howl, thunder, birds, whale) ducks in ONE
+call, `set_bus_volume("air", air_under, 0.05)` on the 0.65↑ crossing
+and `set_bus_volume("air", 1.0, 0.15)` on 0.35↓ (the mixer runs the fade;
+no refractory, so the bus always ends where the head is; water_ambience
+is the bus's only writer; `air_under` = 0.2 in its component, measured
+exactly 0.20× under water in a storm, PR for #19). Fizz still ducks 80%
+and the washes 50% at their write sites; they are water, on `sfx`. The
+ocean bed stays (bodily rumble). `dunk_in_*`/`dunk_out_*` one-shots on
+0.65↑/0.35↓ crossings with
 a shared 0.8 s refractory + drip tail (thresholds independent of the
 visual hysteresis). Debug: `seat.force_submerge_s` one-shot fakes 0.4 m
 for N seconds (`flint render --script-time 3` on a scene copy with it
