@@ -11,7 +11,7 @@ base_vol = { type = "f32", description = "Slap volume at zero intensity", defaul
 vol_gain = { type = "f32", description = "Extra volume per unit intensity", default = 0.55 }
 refractory_min = { type = "f32", description = "Per-edge re-trigger time at full intensity (s)", default = 0.15 }
 refractory_max = { type = "f32", description = "Per-edge re-trigger time at zero intensity (s)", default = 0.35 }
-max_voices = { type = "f32", description = "Approximate concurrent slap voices before soft/med slaps are skipped (hard always plays)", default = 4.0 }
+max_voices = { type = "f32", description = "Concurrent slap voices (slaps, runoffs and settles still sounding, the slap group) before soft/med slaps are skipped (hard always plays)", default = 4.0 }
 breach_v_min = { type = "f32", description = "Minimum water departure speed (m/s) for a crest-breach runoff; also arms the land window", default = 0.3 }
 breach_vol = { type = "f32", description = "Runoff volume at zero breach intensity", default = 0.14 }
 breach_vol_gain = { type = "f32", description = "Extra runoff volume per unit breach intensity", default = 0.4 }
