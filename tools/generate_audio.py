@@ -339,9 +339,9 @@ def gen_dunk():
 
 
 # ── Breach splash: the whale coming down, AS HEARD FROM ~130 m ──────────
-# The distance is rendered into the asset (it plays non-spatial — see
-# whale.rhai): across open water, air absorption strips everything
-# bright, so no slap transient, no droplet/bubble detail. What carries
+# The distance is rendered into the asset (whale.rhai places it for its
+# bearing only, at a flat reach): across open water, air absorption
+# strips everything bright, so no slap transient, no droplet/bubble detail. What carries
 # is a soft deep "whump" — the impact smeared to ~150 ms — the sub
 # thump, and a low rumbling white-water collapse, like far surf.
 def gen_breach_splash():

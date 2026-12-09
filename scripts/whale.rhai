@@ -25,6 +25,19 @@
 //
 // The whale model is a normal PBR entity, so the dusk sun and ambient
 // light it — palette cohesion for free (see specs/foam_followups.md).
+//
+// The boom is a placed one-shot at the splash (#15): the ear gets the
+// direction, the script keeps the level.
+
+// A placed one-shot's reach. Nothing in this script plays nearer than
+// this, so the engine's falloff stays at full volume and the script's own
+// distance line sets the level. 25 m is only play_sound_at's DEFAULT reach.
+const FLAT_REACH = 2000.0;
+// The ears' share of a placed sound heard head-on is 0.768: each ear gets
+// 0.25 + 0.75·(1 + cos)/2 toward it, ears turned π/8 forward (Flint
+// flint-audio pan.rs, Ears::gains). Dividing it out keeps a boom faced
+// head-on as loud as the centred play_sound it replaced.
+const PLACED_GAIN = 1.302;
 
 let scheduled = -1.0;      // game-hour of the next breach (-1 = none)
 let was_in_window = false;
@@ -38,6 +51,9 @@ let splash_exit_done = false;
 let splash_entry_done = false;
 let boom_t = -1.0;         // splash-down audio countdown (speed-of-sound lag)
 let boom_vol = 0.0;
+let boom_x = 0.0;          // where the back hit the water: the boom comes from there
+let boom_y = 0.0;
+let boom_z = 0.0;
 
 let hidden = 8.0;          // parked depth of the body center (half-length + margin)
 let vy0 = 0.0;             // vertical exit speed (m/s), from height + airtime
@@ -65,7 +81,18 @@ fn on_update() {
     if boom_t >= 0.0 {
         boom_t -= dt;
         if boom_t < 0.0 {
-            play_sound("audio/breach_splash.ogg", boom_vol);
+            // Placed at the splash so the boom has a bearing — the only
+            // clue where to look. The reach is flat (min_distance far past
+            // any breach), so the engine's falloff stays out of it: the
+            // level is boom_vol's distance line, as it was centred.
+            // PLACED_GAIN undoes the ears' share of a placed sound faced
+            // head-on — looking at the splash it is exactly as loud as the
+            // centred boom was; turned away it is quieter, as a head is.
+            play_sound_at("audio/breach_splash.ogg", boom_x, boom_y, boom_z, #{
+                volume: boom_vol * global::PLACED_GAIN,
+                min_distance: global::FLAT_REACH,
+                max_distance: global::FLAT_REACH * 2.0,
+            });
             boom_t = -1.0;
         }
     }
@@ -225,14 +252,16 @@ fn on_update() {
             set_position(splash, x, sea, z);
             emit_burst(splash, 90);
             // The sound arrives after the sight — ~340 m/s across the
-            // distance. The far boom plays non-spatial (a placed one-shot
-            // reaches 25 m by DEFAULT; its max_distance option could go
-            // further, but it isn't asked to); distance is rendered into the asset
-            // itself (breach_splash is generated pre-muffled for ~130 m —
-            // see tools/generate_audio.py) with volume scaled on top.
+            // distance — from the splash point. The distance is rendered
+            // into the asset itself (breach_splash is generated
+            // pre-muffled for ~130 m — see tools/generate_audio.py) with
+            // volume scaled on top; the placement adds only the bearing.
             let dist = get_field(me, "whale", "distance");
             boom_t = dist / 340.0;
             boom_vol = clamp(35.0 / dist, 0.08, 0.5);
+            boom_x = x;
+            boom_y = sea;
+            boom_z = z;
         }
     }
 }
