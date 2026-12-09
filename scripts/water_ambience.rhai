@@ -31,6 +31,7 @@ let cur_wind = -1.0;
 let last_ocean = -1.0;
 let last_wind = -1.0;
 let last_sub_lvl = 0.0; // plunge/emerge edge detection (seat.submerged)
+let air_ducked = false; // the air bus is ducked (head under water)
 let dunk_cd = 0.0;      // shared one-shot refractory: chop can't machine-gun
 let drip_t = -1.0;      // pending drip tail after an emerge
 
@@ -180,14 +181,29 @@ fn on_update() {
         set_field(oent, "audio_source", "volume", cur_ocean);
         last_ocean = cur_ocean;
     }
-    // Wind dies with the ears under the surface (ducked at the write, not
-    // through the slow bed slew — a sub-second dunk must be heard). The
-    // ocean bed stays: it reads as body-conducted rumble.
+    // The wind is on the air bus, so the dunk's duck below takes it down
+    // with the rain and the howl; here it only follows the sea.
     let went2 = get_entity("wind_ambience");
-    let wind_out = cur_wind * (1.0 - 0.8 * sub);
-    if went2 >= 0 && abs(wind_out - last_wind) > 0.002 {
-        set_field(went2, "audio_source", "volume", wind_out);
-        last_wind = wind_out;
+    if went2 >= 0 && abs(cur_wind - last_wind) > 0.002 {
+        set_field(went2, "audio_source", "volume", cur_wind);
+        last_wind = cur_wind;
+    }
+
+    // ── The air goes quiet under the surface (#19). The wind, rain and
+    // howl beds, thunder, the birds and the whale's boom all play on the
+    // scene's `air` bus, so one call ducks them together and the mixer
+    // runs the fade (fast in, slower out). This script is the bus's only
+    // writer. It crosses at the dunk one-shots' 0.65 up / 0.35 down, with
+    // no refractory, so the bus always ends up where the head is. The
+    // ocean bed isn't on it: under water it is body-conducted rumble.
+    if !air_ducked && sub > 0.65 {
+        let under = get_field(me, "water_ambience", "air_under");
+        if under == () { under = 0.2; }
+        set_bus_volume("air", under, 0.05);
+        air_ducked = true;
+    } else if air_ducked && sub < 0.35 {
+        set_bus_volume("air", 1.0, 0.15);
+        air_ducked = false;
     }
 
     // ── Proximity lowpass: the mix darkens as the water nears the eye.

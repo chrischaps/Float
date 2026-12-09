@@ -164,7 +164,9 @@ fn on_update() {
     while bi < booms_t.len() {
         booms_t[bi] -= dt;
         if booms_t[bi] <= 0.0 {
-            play_sound(booms_snd[bi], booms_vol[bi]);
+            // On the air bus (#19): a strike heard with the head under
+            // water is ducked with the rest of the air, so it is distant.
+            play_sound(booms_snd[bi], #{ volume: booms_vol[bi], bus: "air" });
             booms_t.remove(bi);
             booms_vol.remove(bi);
             booms_snd.remove(bi);

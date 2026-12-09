@@ -21,6 +21,16 @@ version = "0.1"
 description = "First-person raft on an endless stylized ocean"
 input_config = "config/input.toml"
 
+# The air (#19): everything heard through the air rather than the water or
+# the raft (the wind, rain and storm-howl beds, thunder, the birds' cries,
+# the whale's boom) plays on this bus, under sfx, so --sfx-volume still
+# covers it. water_ambience.rhai ducks it in one call when a swell buries
+# the eye. It's declared here, not in flint.toml, because the itch.io build
+# (tools/package.py) ships the scene but not flint.toml, and a bus that
+# exists only in flint.toml would be missing there, and the duck with it.
+[audio.buses.air]
+parent = "sfx"
+
 [post_process]
 bloom_enabled = true
 bloom_intensity = 0.06
@@ -250,6 +260,7 @@ autoplay = true
 
 [entities.rain_ambience]
 [entities.rain_ambience.audio_source]
+bus = "air"
 file = "audio/rain_loop.ogg"
 loop = true
 autoplay = true
@@ -258,6 +269,7 @@ volume = 0.0
 
 [entities.storm_howl]
 [entities.storm_howl.audio_source]
+bus = "air"
 file = "audio/storm_howl.ogg"
 loop = true
 autoplay = true
@@ -370,6 +382,7 @@ loop = true
 autoplay = true
 spatial = false
 volume = 0.3
+bus = "air"
 
 # ── Near-field water: wash loops ride the raft edges (positioned every
 #    frame by water_ambience.rhai; volumes follow local water activity).
@@ -457,6 +470,7 @@ bed_energy_ref = 3.0
 bed_slew_s = 5.0
 lowpass_near_hz = 2500.0
 lowpass_dist = 1.2
+air_under = 0.2
 [entities.water_ambience.script]
 source = "water_ambience.rhai"
 
