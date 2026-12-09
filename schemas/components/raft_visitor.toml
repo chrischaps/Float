@@ -20,9 +20,10 @@ wander_amp_m = { type = "f32", description = "Slow radial wander amplitude durin
 draft = { type = "f32", description = "How deep the logs sit below the sampled surface (m); a touch lower than the player's raft — waterlogged", default = 0.10 }
 heave_response = { type = "f32", description = "Vertical follow rate (1/s); lower = heavier, lazier than the player's raft", default = 2.6 }
 angular_response = { type = "f32", description = "Pitch/roll follow rate (1/s)", default = 3.0 }
-lap_volume = { type = "f32", description = "Volume of its faint spatial log-lap one-shots", default = 0.25 }
+lap_volume = { type = "f32", description = "Volume of its faint spatial log-lap one-shots (reach: raft2's audio_source min/max_distance)", default = 0.12, panel = { role = "tune", label = "Lap volume", min = 0.0, max = 1.0, step = 0.01 } }
 lap_min_gap_s = { type = "f32", description = "Minimum gap between lap attempts (real seconds)", default = 2.5 }
-creak_volume = { type = "f32", description = "Volume of its occasional spatial creaks", default = 0.18 }
+creak_volume = { type = "f32", description = "Volume of its occasional spatial creaks (same reach as the laps)", default = 0.10, panel = { role = "tune", label = "Creak volume", min = 0.0, max = 1.0, step = 0.01 } }
+bed_volume = { type = "f32", description = "Volume of raft2's wash bed (its audio_source) at full water activity; it never falls below 30% of this during a visit, and is 0 while the raft is away", default = 0.4, panel = { role = "tune", label = "Bed volume", min = 0.0, max = 1.0, step = 0.01 } }
 trigger_visit = { type = "f32", description = "Debug one-shot: set >= 0.5 to fire a visit immediately (bypasses day/window/storm); the script consumes and resets it", default = -1.0, panel = { role = "trigger", label = "Visit now" } }
 debug_log = { type = "bool", description = "Log day ticks, phase transitions, and fired audio", default = false }
 phase = { type = "f32", description = "PUBLISHED by the script (read-only): 0 away, 1 approaching, 2 holding, 3 departing — shown in the F3 Visitor panel", default = 0.0, panel = { role = "status", labels = ["Away", "Approaching", "Holding", "Departing"] } }

@@ -704,6 +704,22 @@ asset = "bird"
 position = [-80.0, -50.0, -80.0]   # own parking spot: not whale [0,-40,130], not birds y=-60
 [entities.raft2.model]
 asset = "raft2"
+# Its voice (#16): water working along an older hull. The engine moves
+# the source with raft2; raft_visitor.rhai fades `volume` (0 while it's
+# parked: a silent loop is paused for free) and gives its laps and creaks
+# this same reach. 150 m is just past the 140 m spawn, so it arrives out
+# of the haze with the raft: -52 dB at the spawn, -9 at 60 m, -0.7 at
+# the 18 m hold (the engine's rolloff 2). A lower pitch than the
+# player's own wash_* loops keeps the two apart.
+[entities.raft2.audio_source]
+file = "audio/wash_loop_2.ogg"
+loop = true
+autoplay = true
+spatial = true
+volume = 0.0
+pitch = 0.88
+min_distance = 2.0
+max_distance = 150.0
 
 [entities.raft_visitor]
 [entities.raft_visitor.raft_visitor]
@@ -724,9 +740,10 @@ wander_amp_m = 2.0
 draft = 0.10            # a touch lower than the player's 0.08 — waterlogged
 heave_response = 2.6    # lazier than the player raft (3.0/3.5)
 angular_response = 3.0
-lap_volume = 0.25
+lap_volume = 0.12       # #16: at the hold ~ the ocean bed's level, 5 dB under your softest lap
 lap_min_gap_s = 2.5
-creak_volume = 0.18
+creak_volume = 0.10
+bed_volume = 0.4        # raft2's wash bed at full water activity (floor 30%)
 trigger_visit = -1.0    # debug one-shot: set >= 0.5 to fire a visit now
 debug_log = false
 phase = 0.0             # published by the script — F3 Visitor panel status
