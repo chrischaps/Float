@@ -34,6 +34,8 @@ let last_sub_lvl = 0.0; // plunge/emerge edge detection (seat.submerged)
 let air_ducked = false; // the air bus is ducked (head under water)
 let dunk_cd = 0.0;      // shared one-shot refractory: chop can't machine-gun
 let drip_t = -1.0;      // pending drip tail after an emerge
+let last_echo = 0.0;    // the sfx bus's echo / reverb mix last set (the
+let last_verb = 0.0;    // scene's [audio.buses.sfx] starts both at 0)
 
 fn sstep(t) {
     let c = clamp(t, 0.0, 1.0);
@@ -224,6 +226,46 @@ fn on_update() {
     // tear's lowpass_scale and a dunk never multiply into sub-audible mud.
     let uw_hz = 20000.0 + (400.0 - 20000.0) * sstep(sub);
     set_audio_lowpass(if uw_hz < prox_hz { uw_hz } else { prox_hz });
+
+    // ── The sfx bus's spaces (#23). A drunk tear doubles the picture with
+    // a ghost; the echo is that ghost heard (its time and feedback are the
+    // scene's [audio.buses.sfx] echo). A dead calm empties the mix; the
+    // reverb lets the collapse's last laps ring out over the glass and the
+    // return's first ones come back in a room (the hold itself is near
+    // silent, measured: little there to ring). Everything on sfx is in
+    // both: the wash loops and beds, and the air bus under it (wind, rain,
+    // thunder, birds, whale), so a bird's cry in a drunk tear echoes. Both
+    // follow their event's published envelope, so they rise and fall with
+    // it, and both are exactly 0 outside it. The mixer runs the fade between
+    // the guarded writes, so a ramp is heard smooth, not as steps.
+    let drunk = 0.0;
+    if rent >= 0 {
+        let am = get_field(rent, "reality", "active_mode");
+        let rm = get_field(rent, "reality", "mix");
+        if am != () && rm != () && am > 2.5 && am < 3.5 { drunk = clamp(rm, 0.0, 1.0); }
+    }
+    let calm = 0.0;
+    if dce >= 0 {
+        let c = get_field(dce, "dead_calm", "calm");
+        if c != () { calm = clamp(c, 0.0, 1.0); }
+    }
+    let k_echo = get_field(me, "water_ambience", "drunk_echo");
+    let k_verb = get_field(me, "water_ambience", "calm_reverb");
+    // The publishers write on a 0.005 step, so an envelope's last value can
+    // sit a hair above 0: under 0.01 is off.
+    if drunk < 0.01 { drunk = 0.0; }
+    if calm < 0.01 { calm = 0.0; }
+    let echo = if k_echo == () { 0.0 } else { clamp(k_echo * drunk, 0.0, 1.0) };
+    let verb = if k_verb == () { 0.0 } else { clamp(k_verb * calm, 0.0, 1.0) };
+    // Write on a 0.005 step, and always the final 0, so the bus ends dry.
+    if abs(echo - last_echo) > 0.005 || (echo == 0.0 && last_echo != 0.0) {
+        set_bus_echo("sfx", echo, 0.3);
+        last_echo = echo;
+    }
+    if abs(verb - last_verb) > 0.005 || (verb == 0.0 && last_verb != 0.0) {
+        set_bus_reverb("sfx", verb, 1.0);
+        last_verb = verb;
+    }
 
     // ── Plunge / emerge one-shots. Thresholds sit inside the visual
     // hysteresis band on purpose (independent — the picture can flicker

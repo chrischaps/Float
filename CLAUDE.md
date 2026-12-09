@@ -89,9 +89,10 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   `play_sound_at(name,x,y,z,#{volume, pitch, bus, min_distance,
   max_distance, rolloff, max_same, doppler, send, group})`,
   `set_audio_lowpass(hz[,fade])`.
-  Audio since the 2026-12-08 pull (Flint #2067–#2102; only `music.rhai`
-  uses it so far — `play_audio`/`stop_audio` and the faded
-  `set_bus_volume`, #20): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
+  Audio since the 2026-12-08 pull (Flint #2067–#2102; `music.rhai` uses
+  `play_audio`/`stop_audio` and the faded `set_bus_volume` (#20),
+  `water_ambience.rhai` the air duck (#19) and the sfx bus's
+  `set_bus_echo`/`set_bus_reverb` (#23)): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
   `audio_source` (#2069; `audio_source.rolloff` too); `play_sound_on(entity,
   name[,opts])` hangs a sound on an entity and `set_sound_position(handle,
   x,y,z)` moves one (#2075, with Doppler); `set_bus_volume(bus, v[,fade])`,
@@ -142,6 +143,18 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   scale their bus for the WHOLE run, under every volume a script sets
   (Flint #2071 — before, only where the bus started); `--mute` silences the
   main track while sounds still play.
+  The sfx bus has two spaces (#23), declared in the scene's
+  `[audio.buses.sfx]` (`echo` 0.22 s / feedback 0.3, `reverb` feedback
+  0.9 / damping 0.15) and silent until `water_ambience.rhai` turns one up:
+  the echo at `drunk_echo` × a drunk tear's published `mix` (the ghost,
+  heard), the reverb at `calm_reverb` × the dead calm's `calm` (F3 "Water
+  ambience" sliders; 0 = dry). A `reverb`/`echo` table that leaves out
+  `mix` STARTS AT 0.3 (Flint's `SPACE_MIX`), so the scene says `mix = 0`.
+  No reader returns a bus's echo/reverb mix (nor does the F3 Audio panel):
+  check "dry outside the event" by diffing `--sound-out` WAVs against a
+  run without the script (same `--seed`): at #23 they were sample-identical
+  outside each event. Everything on sfx is in both, `air` (#19) included,
+  so a bird's cry during a drunk tear echoes too.
 - Float's looping `audio_source` COMPONENT beds (`wash_*`, ocean/wind/
   rain/storm beds) are `autoplay = true` at volume 0 and scripts only fade
   them. That is Float's choice, no longer the engine's limit: since Flint

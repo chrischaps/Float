@@ -21,6 +21,17 @@ version = "0.1"
 description = "First-person raft on an endless stylized ocean"
 input_config = "config/input.toml"
 
+# The sfx bus's two spaces (#23), both silent until water_ambience.rhai
+# turns one up: the echo during a drunk tear (the ghost, heard), the reverb
+# through a dead calm (the few sounds left ring over the glass). Only the
+# room is set here; the script sets how much of it you hear. `mix = 0` must
+# be said: a table that leaves it out starts at 0.3 (Flint's SPACE_MIX), and
+# the whole game would ring. Declared in the scene, not flint.toml, because
+# the itch.io build ships the scene but not flint.toml.
+[audio.buses.sfx]
+echo = { time = 0.22, feedback = 0.3, mix = 0.0 }
+reverb = { feedback = 0.9, damping = 0.15, mix = 0.0 }
+
 # The air (#19): everything heard through the air rather than the water or
 # the raft (the wind, rain and storm-howl beds, thunder, the birds' cries,
 # the whale's boom) plays on this bus, under sfx, so --sfx-volume still
@@ -470,6 +481,8 @@ bed_energy_ref = 3.0
 bed_slew_s = 5.0
 lowpass_near_hz = 2500.0
 lowpass_dist = 1.2
+drunk_echo = 0.25
+calm_reverb = 0.3
 air_under = 0.2
 [entities.water_ambience.script]
 source = "water_ambience.rhai"
