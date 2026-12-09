@@ -1,0 +1,249 @@
+//! Every scene pipeline whose MSAA sample count is baked in, as one set
+//! (ADR 0118 decision 1, #735).
+//!
+//! An MSAA change used to rebuild these field by field, and a pipeline
+//! added later had to be added there by hand too: shallow wooze's sets, the
+//! lighten echo and the soft edge weren't, so the next frame bound a 1x
+//! pipeline in a 4x pass (a wgpu validation error, a panic natively).
+//! Now [`ScenePipelines::build`] makes the whole set and the renderer
+//! replaces it whole, so a new pipeline is one field here and the struct
+//! literal in `build` won't compile without it. The sample count lives here
+//! and nowhere else, so nothing can be built against a stale one.
+
+use crate::billboard_pipeline::BillboardPipeline;
+use crate::instanced_pipeline::InstancedPipelines;
+use crate::pipeline::{RenderPipeline, SceneLayouts};
+use crate::pipeline_cache::shared;
+use crate::sky_pipeline::SkyPipeline;
+use crate::skybox_pipeline::SkyboxPipeline;
+use crate::wooze_pipeline::WoozePipelineSet;
+use std::sync::Arc;
+
+/// Which of the pipelines that may be missing a set has, so a rebuild makes
+/// the same ones: shallow wooze's are built on the first woozy draw, and
+/// the sky is left out when its shader fails to
+/// build on this GPU (their buffers are only made when they did).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Present {
+    /// The instanced static draws' (#1824): built on the first batch.
+    pub instanced: bool,
+    pub wooze_standard: bool,
+    pub sky: bool,
+}
+
+impl Present {
+    /// What a new renderer builds: everything but what waits to be needed.
+    pub const NEW: Self = Self {
+        instanced: false,
+        wooze_standard: false,
+        sky: true,
+    };
+}
+
+/// The scene passes' pipelines at one sample count.
+///
+/// Each is an `Arc` from [`crate::pipeline_cache::shared`], keyed by the
+/// format and sample count: their shaders and layouts are the binary's
+/// own, so those two are all a set depends on, and with the cache on the
+/// next renderer on the device takes the same set (#911). What they hold
+/// besides pipelines and layouts is constant (the billboard quad). The 2D
+/// sprites' pipeline, which held a uniform buffer the frame writes, is the
+/// sprite package's since #1665, the grass's the grass package's since
+/// #1742 and the ocean's the ocean package's since #1741.
+pub(crate) struct ScenePipelines {
+    samples: u32,
+    format: wgpu::TextureFormat,
+    pub main: Arc<RenderPipeline>,
+    /// Instanced static draws (#1824): built the first frame a scene has
+    /// a batch.
+    pub instanced: Option<Arc<InstancedPipelines>>,
+    /// Shallow wooze (#215): built the first frame a draw needs them.
+    pub wooze_standard: Option<Arc<WoozePipelineSet>>,
+    pub billboard: Option<Arc<BillboardPipeline>>,
+    pub sky: Option<Arc<SkyPipeline>>,
+    pub skybox: Option<Arc<SkyboxPipeline>>,
+}
+
+impl ScenePipelines {
+    /// Every pipeline for targets of `format` at `samples` MSAA samples,
+    /// against `layouts`, building the optional ones `present` names. The
+    /// layouts each pipeline makes for itself are equal to the last set's,
+    /// which wgpu (and WebGPU) treat as the same layout, so bind groups made
+    /// against the old set stay valid with the new one.
+    pub fn build(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        layouts: &SceneLayouts,
+        present: Present,
+        features: &mut super::features::FeatureSet,
+    ) -> Self {
+        let key = (format, samples);
+        // Each render feature's pipelines at this sample count (ADR 0141
+        // section 5): the only place a feature is told it, so an MSAA change
+        // can't skip one (#735)
+        build_feature_pipelines(device, format, samples, layouts, features);
+        let main = shared(device, "scene: PBR", key, || {
+            RenderPipeline::new(device, format, samples, layouts)
+        });
+        let instanced = present
+            .instanced
+            .then(|| instanced(device, format, samples, layouts));
+        let wooze_standard = present
+            .wooze_standard
+            .then(|| wooze_standard(device, &main, format, samples));
+
+        // Graceful degradation: a GPU that can't build one of these (no
+        // compute shaders, a driver that crashes compiling) goes without it.
+        let sky = present
+            .sky
+            .then(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shared(device, "scene: sky", key, || {
+                        SkyPipeline::new(device, format, samples)
+                    })
+                }))
+                .map_err(|_| {
+                    tracing::warn!("Sky pipeline creation failed — procedural sky disabled")
+                })
+                .ok()
+            })
+            .flatten();
+
+        Self {
+            samples,
+            format,
+            billboard: Some(shared(device, "scene: billboard", key, || {
+                BillboardPipeline::new(device, format, samples)
+            })),
+            skybox: Some(shared(device, "scene: skybox", key, || {
+                SkyboxPipeline::new(device, format, samples)
+            })),
+            main,
+            instanced,
+            wooze_standard,
+            sky,
+        }
+    }
+
+    /// The format every pipeline here draws into.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// The same set at another sample count: what an MSAA change does.
+    pub fn rebuilt(
+        &self,
+        device: &wgpu::Device,
+        samples: u32,
+        layouts: &SceneLayouts,
+        features: &mut super::features::FeatureSet,
+    ) -> Self {
+        Self::build(
+            device,
+            self.format,
+            samples,
+            layouts,
+            self.present(),
+            features,
+        )
+    }
+
+    /// The sample count every pipeline here was built with.
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// Which optional pipelines this set has. Names every field, so one
+    /// added to the struct must be placed here (and in [`Present`]) to
+    /// compile.
+    pub fn present(&self) -> Present {
+        let Self {
+            samples: _,
+            format: _,
+            main: _,
+            instanced,
+            wooze_standard,
+            billboard: _,
+            sky,
+            skybox: _,
+        } = self;
+        Present {
+            instanced: instanced.is_some(),
+            wooze_standard: wooze_standard.is_some(),
+            sky: sky.is_some(),
+        }
+    }
+
+    /// Build shallow wooze's standard set if asked for and not built yet,
+    /// at this set's sample count. (A render feature builds its own woozy
+    /// sets: rig's skinned one, #1744.)
+    pub fn ensure_wooze(&mut self, device: &wgpu::Device, standard: bool) {
+        if standard && self.wooze_standard.is_none() {
+            self.wooze_standard = Some(wooze_standard(
+                device,
+                &self.main,
+                self.format,
+                self.samples,
+            ));
+        }
+    }
+
+    /// Build the instanced static draws' pipelines if not built yet (#1824).
+    pub fn ensure_instanced(&mut self, device: &wgpu::Device, layouts: &SceneLayouts) {
+        if self.instanced.is_none() {
+            self.instanced = Some(instanced(device, self.format, self.samples, layouts));
+        }
+    }
+}
+
+/// The instanced static draws' pair (#1824), keyed as the PBR set is.
+fn instanced(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    layouts: &SceneLayouts,
+) -> Arc<InstancedPipelines> {
+    shared(device, "scene: PBR instanced", (format, samples), || {
+        InstancedPipelines::new(device, format, samples, layouts)
+    })
+}
+
+/// Shallow wooze's standard set over `main`, which is itself keyed by the
+/// same format and sample count.
+fn wooze_standard(
+    device: &wgpu::Device,
+    main: &RenderPipeline,
+    format: wgpu::TextureFormat,
+    samples: u32,
+) -> Arc<WoozePipelineSet> {
+    shared(device, "scene: wooze", (format, samples), || {
+        WoozePipelineSet::standard(device, main, format, samples)
+    })
+}
+
+/// Every pipeline of `features` for targets of `format` at `samples`: a
+/// set's build, and a new set handed to a built renderer
+/// (`SceneRenderer::set_features`, #1801).
+pub(super) fn build_feature_pipelines(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    samples: u32,
+    layouts: &SceneLayouts,
+    features: &mut super::features::FeatureSet,
+) {
+    let cx = crate::feature::PipelineCx {
+        device,
+        format,
+        samples,
+        layouts: crate::feature::FeatureLayouts {
+            transform: &layouts.transform_bind_group_layout,
+            material: &layouts.material_bind_group_layout,
+            lights: &layouts.light_bind_group_layout,
+            bones: &layouts.bone_bind_group_layout,
+        },
+    };
+    for feature in &mut features.list {
+        feature.build_pipelines(&cx);
+    }
+}

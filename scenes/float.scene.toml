@@ -22,12 +22,11 @@ description = "First-person raft on an endless stylized ocean"
 input_config = "config/input.toml"
 
 [post_process]
-enabled = true
 bloom_enabled = true
 bloom_intensity = 0.06
 bloom_threshold = 1.0
 vignette_enabled = true
-vignette = 0.18
+vignette_intensity = 0.18
 fog_enabled = true
 fog_color = [0.70, 0.82, 0.92]
 fog_density = 0.0015
@@ -148,6 +147,7 @@ hour_center_tron = 22.0    # late night
 hour_width_tron = 3.0
 mask_scale = 3.0
 mask_style = 0.0           # fbm patches (1 = radial iris)
+base_vignette = 0.18       # = [post_process] vignette_intensity: keep in sync
 trigger_mode = -1.0        # one-shots + debug (F3 panel writes these)
 end_now = false
 mix_override = -1.0
@@ -244,8 +244,9 @@ shape_extents = [7.0, 0.5, 7.0]
 world_space = true
 autoplay = true
 
-# Weather audio beds: volume-faded by weather.rhai (component sources
-# have no play/stop — autoplay at 0 and fade, like the music beds).
+# Weather audio beds: volume-faded by weather.rhai (autoplay at 0 and
+# fade, like the music beds — Float's choice; play_audio/stop_audio exist
+# since Flint #2069).
 
 [entities.rain_ambience]
 [entities.rain_ambience.audio_source]
@@ -311,13 +312,13 @@ splash_response = 1.0
 foam_glow_color = [0.35, 0.95, 0.75, 1.0]
 foam_glow = 0.0
 rain_ripple = 0.0       # impact rings; weather.rhai drives it with the rain
-show_probe = false      # parity buoy; toggle in F3 Ocean Debug → Diagnostics
 
 # ── Wave probe: CPU/GPU parity check (bright buoy pinned to
 #    ocean_height; if it detaches from the surface, parity broke).
-#    Off by default — toggled by ocean.show_probe (F3 Ocean Debug →
-#    Diagnostics); spawns parked underwater so it never flashes on
-#    the first frame. ──
+#    Parked underwater for good: the ocean has no `show_probe` since
+#    Flint #749, whose F3 Ocean Debug → Wave probe switch draws the
+#    parity cross itself, and wave_probe.rhai parks the buoy when the
+#    field isn't there. ──
 
 [entities.wave_probe]
 [entities.wave_probe.transform]
@@ -489,8 +490,9 @@ debug_log = false
 source = "raft_audio.rhai"
 
 # ── Music (M7): four time-of-day beds crossfaded by music.rhai. The
-#    engine has no play/stop script API, so sources must keep
-#    autoplay = true and start at volume 0 — the script fades them. ──
+#    sources keep autoplay = true and start at volume 0 — the script
+#    only fades them (its choice since Flint #2069 added
+#    play_audio/stop_audio; before, it was the engine's limit). ──
 
 [entities.music_day]
 [entities.music_day.audio_source]

@@ -2,8 +2,8 @@
 //! `PlayerApp` (the first step toward the roadmap's plugin system; ADR 0071).
 //!
 //! A game that wraps `PlayerApp` in its own binary can add native Rhai
-//! functions, run per-frame Rust before the scripts, and see window events
-//! before the player does. Every method has a no-op default, and a player
+//! functions and procgen generators, run per-frame Rust before the scripts,
+//! and see window events before the player does. Every method has a no-op default, and a player
 //! with no extensions behaves exactly as it did before they existed.
 //!
 //! ```ignore
@@ -21,11 +21,11 @@
 //! player.add_extension(Box::new(MyGame { .. }));
 //! ```
 
-use flint_audio::{AudioSystem, Bus};
-use flint_core::{EntityId, Vec3};
+use flint_core::EntityId;
 use flint_ecs::FlintWorld;
 use flint_import::ImportedMaterial;
-use flint_render::{Camera, GrassGround, SceneRenderer, Vertex};
+pub use flint_package::Stage;
+use flint_render::{Camera, SceneRenderer, Vertex};
 use flint_runtime::{GameClock, GameEvent, InputState, PersistentStore};
 use winit::event::{ElementState, WindowEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
@@ -47,10 +47,159 @@ pub trait PlayerExtension {
     /// atomics).
     fn register_script_api(&mut self, _engine: &mut rhai::Engine) {}
 
+    /// Declare functions through Flint's builder (ADR 0116), so they are
+    /// listed with their parameters and a doc beside the engine's
+    /// (`ScriptSystem::api_listing`), take integers where they want
+    /// numbers, and reach the world through the call handle:
+    ///
+    /// ```ignore
+    /// use flint_script::api::builder::kind::{Entity, Num};
+    /// let mut m = api.module("mygame");
+    /// m.func("boost", "Push the kart forward by this many m/s.")
+    ///     .arg("kart", Entity)
+    ///     .arg("speed", Num)
+    ///     .run(|call, (kart, speed)| { /* call.world_mut()? */ Ok(()) });
+    /// ```
+    ///
+    /// Called once from `add_extension`, after `register_script_api`.
+    /// Functions registered there, on the raw engine, still work and are
+    /// listed as undeclared.
+    fn declare_script_api(&mut self, _api: &mut flint_script::api::ScriptApi) {}
+
+    /// The run's resources (ADR 0137 decision 2), once, from
+    /// `add_extension`, after the script API hooks: where a package keeps
+    /// what a game may add to. The one use so far is a game's own procgen
+    /// generators (ADR 0119, #195), which go into the procgen package's
+    /// registry, built-ins already in:
+    ///
+    /// ```ignore
+    /// fn resources(&mut self, resources: &mut flint_package::Resources) {
+    ///     if let Some(generators) = flint_procgen::player::generators_mut(resources) {
+    ///         generators.register(Box::new(RockGenerator));
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A spec whose `generator` names a type registered there resolves like
+    /// a built-in's: generated at load (or queued, under `--procgen-defer`),
+    /// cached in memory and on the disk, and uploaded before the model
+    /// loader looks for a file of that name. A generator with a built-in's
+    /// type name replaces the built-in. Generators are `Send + Sync` and
+    /// stateless; see `packages/procgen/crates/flint-procgen/CONTRIBUTING.md`
+    /// for writing one. Add the extension before the event loop starts: the
+    /// first scene's specs are resolved as it loads, and a spec resolved
+    /// before its generator was registered has already fallen through to a
+    /// file or a placeholder.
+    ///
+    /// Only the player sees these: `flint gen`, `flint edit` and
+    /// `flint render` build their registries from the built-ins alone. In a
+    /// run without the procgen package there is no registry to find. This
+    /// was `register_generators(&mut GeneratorRegistry)` until #1557, which
+    /// moved procgen out of this crate.
+    fn resources(&mut self, _resources: &mut flint_package::Resources) {}
+
+    /// The game's own Rust styles (#419): stylize passes written as the
+    /// engine's are (a `static` [`StyleDescriptor`] built with its `const`
+    /// constructor and a `create` that builds a `StylePass`). Called once,
+    /// from `add_extension`, which registers each with
+    /// [`flint_render::stylize::register`]; from then on a style here is
+    /// one like a built-in: F4 lists it (tagged `game`), `--style <name>`
+    /// and `[post_process.styles.<name>]` switch it on, and the player
+    /// draws it.
+    ///
+    /// Add the extension before the event loop starts: the scene's
+    /// `[post_process]` is read against the registry when the renderer is
+    /// made, and a table naming a style not yet registered is dropped. A
+    /// name that is taken (a built-in, a user `.shader.toml` style already
+    /// loaded, another extension's) is refused with an error in the log and
+    /// the rest still register. The registry is the process's, so a second
+    /// `PlayerApp` given the same descriptors changes nothing.
+    ///
+    /// Only the player sees these: `flint render`, `flint edit` and the
+    /// viewer are other binaries. Example game binary:
+    /// `crates/flint-player/examples/cyanotype/`.
+    ///
+    /// [`StyleDescriptor`]: flint_render::stylize::StyleDescriptor
+    fn styles(&self) -> Vec<&'static flint_render::stylize::StyleDescriptor> {
+        Vec::new()
+    }
+
     /// Per-frame Rust, run after the clock ticks and before the scripts'
     /// `on_update`, so anything written to the world here is visible to
-    /// scripts in the same frame.
+    /// scripts in the same frame. It falls between [`Stage::Input`] and
+    /// [`Stage::PreScripts`].
     fn pre_update(&mut self, _ctx: &mut ExtensionCtx) {}
+
+    /// The game's own script modules (ADR 0116, #698, #754): declared once,
+    /// from `add_extension`, and enabled for the whole run, beside the
+    /// modules the scene's subsystems enable. A module is a type
+    /// implementing [`flint_script::ScriptModule`] held in a `static`:
+    ///
+    /// ```ignore
+    /// static KART: KartModule = KartModule;
+    /// const MODULES: &[&dyn flint_script::ScriptModule] = &[&KART];
+    ///
+    /// fn script_modules(&self) -> &[&'static dyn flint_script::ScriptModule] {
+    ///     MODULES
+    /// }
+    /// ```
+    ///
+    /// Its functions are listed under its name with the engine's
+    /// (`ScriptSystem::api_listing`), read what the extension left them
+    /// with [`ExtensionCtx::set_module_state`], and may queue a
+    /// `ScriptCommand::Module` that [`script_command`](Self::script_command)
+    /// takes. Add the extension before the event loop starts, so the first
+    /// scene's `on_init` can call them.
+    fn script_modules(&self) -> &[&'static dyn flint_script::ScriptModule] {
+        &[]
+    }
+
+    /// The scene is up: its world, settings and renderer state are in and
+    /// its scripts have run `on_init`. Called at the end of every scene's
+    /// entry, the first one and each transition's, after the engine's own
+    /// subsystems have heard it.
+    fn scene_loaded(&mut self, _ctx: &mut ExtensionCtx) {}
+
+    /// The scene is going: its scripts have heard `on_scene_exit` and
+    /// nothing has been cleared yet, so drop here what names its entities.
+    /// Called before a transition tears the scene down, and before the
+    /// engine's subsystems hear it (they go the other way round from
+    /// `scene_loaded`, last added first).
+    fn scene_unloading(&mut self, _ctx: &mut ExtensionCtx) {}
+
+    /// A stage of the frame (ADR 0117 decision 1): called at each [`Stage`]
+    /// the engine's own subsystems hear, after them. See [`Stage`] for where
+    /// each falls: [`Stage::Clock`] before the clock ticks, the rest in the
+    /// core's one frame order.
+    ///
+    /// ```ignore
+    /// fn update(&mut self, stage: Stage, ctx: &mut ExtensionCtx) {
+    ///     if stage == Stage::Physics {
+    ///         // the bodies have moved; the camera hasn't followed yet
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Only the player calls it, as it does every hook here:
+    /// `flint render --scripts` is the engine's own binary and links no
+    /// game's Rust, so a capture of a scene that needs the extension is the
+    /// game binary's, with `--frame-step`.
+    fn update(&mut self, _stage: Stage, _ctx: &mut ExtensionCtx) {}
+
+    /// A script's command, before the engine applies it and after the
+    /// scene's subsystems have passed on it. Return `true` to take it: then
+    /// nothing else sees it. Here the game carries out what its modules'
+    /// functions queued as a `ScriptCommand::Module` with a payload of its
+    /// own type (`ScriptCommand::Module(m)`, then `m.payload::<MyCommand>()`). The frame drains its
+    /// commands twice: after the physics steps, for what `on_update` asked,
+    /// and after `on_draw_ui`.
+    fn script_command(
+        &mut self,
+        _command: &flint_script::context::ScriptCommand,
+        _ctx: &mut ExtensionCtx,
+    ) -> bool {
+        false
+    }
 
     /// See a window event before the player does. Return `true` to consume
     /// it. Only input events (keyboard, IME, mouse buttons, wheel, cursor
@@ -96,9 +245,33 @@ pub trait PlayerExtension {
     /// field rather than quitting), and clicks and the wheel over an egui
     /// area. Clicks on empty space still reach the game.
     ///
-    /// Use windows and areas, or side and top panels. A `CentralPanel`
-    /// covers the whole window, so it takes every click from the game.
-    fn ui(&mut self, _ctx: &egui::Context) {}
+    /// `ui` is the frame's root `egui::Ui`, the one `Context::run_ui` hands
+    /// out (ADR 0121): the shape of eframe's `App::ui` and egui's
+    /// `Plugin::on_begin_pass`. It covers the whole window with no margin
+    /// or background. Show panels on it
+    /// (`egui::Panel::left("inventory").show(ui, |ui| ..)`; a panel on the
+    /// root takes its room from the whole window) and windows and areas
+    /// from it (`egui::Window::new("Quests").show(ui, |ui| ..)`: a `Ui`
+    /// derefs to its `Context`). `ui.ctx()` is the `Context`, to clone or
+    /// keep. A `CentralPanel` covers the whole window, so it takes every
+    /// click from the game.
+    ///
+    /// Before ADR 0121 this took `&egui::Context`. A game's
+    /// `fn ui(&mut self, ctx: &egui::Context)` becomes
+    /// `fn ui(&mut self, ctx: &mut egui::Ui)`, and the body compiles as it
+    /// was: `show(ctx, ..)`, `ctx.input(..)`, `ctx.clone()` and passing
+    /// `ctx` on as a `&Context` all go through the `Deref`.
+    fn ui(&mut self, _ui: &mut egui::Ui) {}
+
+    /// The name `ui` had for one release (#946), when `ui` still took a
+    /// `Context`. The player still calls it, and it calls [`ui`](Self::ui),
+    /// so a game that overrode it draws as before.
+    #[deprecated(
+        note = "`ui` now takes the root `&mut egui::Ui`: rename `fn root_ui` to `fn ui` (ADR 0121)"
+    )]
+    fn root_ui(&mut self, ui: &mut egui::Ui) {
+        self.ui(ui);
+    }
 
     /// Add to or change egui's fonts before the player installs them
     /// (ADR 0081). `defs` already holds the project's `fonts/` (each file
@@ -135,44 +308,114 @@ pub trait PlayerExtension {
     fn debug_panel_ui(&mut self, _name: &str, _ui: &mut egui::Ui) {}
 }
 
-/// What an extension can reach during `pre_update`.
+/// Each extension's egui on the frame's root `Ui`, in the order they were
+/// added (ADR 0121). The call goes through the deprecated `root_ui`, whose
+/// default calls `ui`, so a game that still overrides `root_ui` draws too.
+#[expect(deprecated)]
+pub(crate) fn draw_ui(extensions: &mut [Box<dyn PlayerExtension>], ui: &mut egui::Ui) {
+    for ext in extensions.iter_mut() {
+        ext.root_ui(ui);
+    }
+}
+
+/// What an extension can reach in `pre_update`, at a [`Stage`], as a scene
+/// comes or goes, and at a script command.
 pub struct ExtensionCtx<'a> {
     pub world: &'a mut FlintWorld,
-    /// Already ticked for this frame.
+    /// Already ticked for this frame (at [`Stage::Clock`], last frame's).
     pub clock: &'a GameClock,
-    /// This frame's input, before scripts read it.
+    /// This frame's input.
     pub input: &'a InputState,
-    /// Last frame's camera; scripts and physics may move it later this frame.
+    /// The camera as it stands: last frame's until [`Stage::Physics`],
+    /// final for the frame from [`Stage::PostPhysics`] on.
     pub camera: &'a Camera,
     /// The renderer and GPU handles, for uploading meshes and textures.
     /// `None` until the window and renderer exist.
     pub gpu: Option<ExtensionGpu<'a>>,
     /// The store scripts read and write with `persist_get` / `persist_set`
-    /// (`save/persist.toml`; ADR 0080). Writes here are visible to scripts
+    /// (the game's save file; ADR 0080). Writes here are visible to scripts
     /// this frame, and join the player's save: one second after a burst of
     /// changes, on scene transitions and on exit. Call
     /// [`PersistentStore::request_flush`] to save at the end of this frame
     /// instead. Scripts can read every key, so keep secrets out of it.
     pub persist: &'a mut PersistentStore,
-    /// The player's audio: play sounds, load sounds made in memory, and set
-    /// the mixer buses (ADR 0084). See [`ExtensionAudio`].
-    pub audio: ExtensionAudio<'a>,
+    /// The run's resources (ADR 0137): what the packages lend an
+    /// extension. The sound is the audio package's since #1619:
+    /// `flint_audio::player::audio(ctx.resources)` plays sounds, loads
+    /// sounds made in memory and sets the mixer buses (ADR 0084), `None`
+    /// in a build without the package or a run with no sound.
+    pub resources: &'a mut flint_package::Resources,
     /// The meshes uploaded as ray targets ([`MeshOptions::ray_target`]),
     /// where the last frame drew them (ADR 0105): cast a ray or a segment
     /// through it to find the first thing drawn along it. Empty until the
     /// first frame is drawn. Scripts cast through the same scene.
-    pub rays: std::sync::Arc<flint_core::ray_mesh::RayScene>,
+    pub rays: std::sync::Arc<flint_geometry::ray_mesh::RayScene>,
+    /// The current scene's top-level tables, as its file wrote them (#686):
+    /// `[post_process]`, `[camera]`, and any table of the game's own. See
+    /// [`scene_table`](Self::scene_table). A scene transition replaces
+    /// them, so read here each frame (or when the scene changes) rather
+    /// than once at start.
+    pub scene_tables: &'a toml::Table,
     /// Events fired with `fire_event`, queued for this frame's scripts.
     pub(crate) fired_events: &'a mut Vec<GameEvent>,
     pub(crate) cursor_captured: bool,
+    /// For [`ExtensionCtx::set_module_state`].
+    pub(crate) script: &'a mut flint_script::ScriptSystem,
 }
 
 impl ExtensionCtx<'_> {
+    /// Hand the game's script modules ([`PlayerExtension::script_modules`])
+    /// what their functions read, one value per type: a module function
+    /// gets it back with `call.ctx().module_state.get_mut::<T>()` (the
+    /// type's `Default` until a value is set). Set it at the stage before
+    /// the scripts that read it run, [`Stage::PreScripts`] for `on_update`.
+    pub fn set_module_state<T: std::any::Any + Send>(&mut self, value: T) {
+        self.script.set_module_state(value);
+    }
+
     /// Whether the cursor is captured now (ADR 0110), as scripts'
     /// `is_cursor_captured()` reads it. While it is, `input.mouse_position`
     /// is the window centre and clicks skip egui.
     pub fn is_cursor_captured(&self) -> bool {
         self.cursor_captured
+    }
+
+    /// The current scene's `[<name>]` table as its file wrote it, or `None`
+    /// when the scene has none (#686).
+    ///
+    /// This is how a game gives a scene its own settings: the scene writes
+    /// `[weather]`, the game's schema layer declares `[table.weather]` in
+    /// `schemas/scene/weather.toml` (so `flint validate` checks every field
+    /// and a misspelled `[wether]` is named), and the extension reads it
+    /// here. The values are the file's own: a default the schema states is
+    /// not filled in, so read with a fallback.
+    ///
+    /// ```ignore
+    /// let rain = ctx
+    ///     .scene_table("weather")
+    ///     .and_then(|weather| flint_core::toml_util::toml_f32(weather.get("rain")?))
+    ///     .unwrap_or(0.0);
+    /// ```
+    pub fn scene_table(&self, name: &str) -> Option<&toml::Table> {
+        self.scene_tables.get(name)?.as_table()
+    }
+
+    /// [`scene_table`](Self::scene_table) read into a type of the game's:
+    /// `None` when the scene has no such table, `Err` when it doesn't fit.
+    ///
+    /// ```ignore
+    /// #[derive(serde::Deserialize, Default)]
+    /// #[serde(default)]
+    /// struct Weather { rain: f32, wind: [f32; 3] }
+    ///
+    /// let weather: Weather = ctx.scene_table_as("weather").transpose()?.unwrap_or_default();
+    /// ```
+    pub fn scene_table_as<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Option<Result<T, toml::de::Error>> {
+        let table = self.scene_table(name)?;
+        Some(toml::Value::Table(table.clone()).try_into())
     }
 
     /// Fire a custom game event, as a script's `fire_event_data` does.
@@ -204,170 +447,6 @@ impl ExtensionCtx<'_> {
         model.insert("runtime".into(), true.into());
         self.world
             .merge_component(entity, flint_core::components::MODEL, model.into())
-    }
-}
-
-/// The player's audio, as an extension reaches it (ADR 0084).
-///
-/// Sounds are cached by name, the same cache scripts' `play_sound` and
-/// `audio_source.file` read: a sound loaded here can be played from a
-/// script, and a file the scene preloaded (`audio/<file>`) can be played
-/// from here. Loading needs no audio device; playing without one does
-/// nothing, so a game needn't check.
-///
-/// ```ignore
-/// // Once: a sound made in code, mono at 44.1 kHz.
-/// ctx.audio.load_samples("blip", 44_100, &[&samples])?;
-/// // Any frame:
-/// ctx.audio.play("blip", &SoundOptions::new().volume(0.5).pitch(1.2))?;
-/// ctx.audio.play("audio/door.ogg", &SoundOptions::new().at(pos).distances(2.0, 60.0))?;
-/// // Heard from far off, fading like a sound in the open:
-/// ctx.audio.play("bell", &SoundOptions::new().at(pos).distances(10.0, 400.0).rolloff(0.7))?;
-/// ctx.audio.set_bus_volume(Bus::Music, 0.4);
-/// ```
-pub struct ExtensionAudio<'a> {
-    pub(crate) system: &'a mut AudioSystem,
-}
-
-impl<'a> ExtensionAudio<'a> {
-    pub(crate) fn new(system: &'a mut AudioSystem) -> Self {
-        Self { system }
-    }
-
-    /// Whether there's a device to play on. Without one, every sound is
-    /// silent, though loading still works.
-    pub fn is_available(&self) -> bool {
-        self.system.engine.is_available()
-    }
-
-    /// Whether a sound is cached under `name`.
-    pub fn has_sound(&self, name: &str) -> bool {
-        self.system.engine.has_sound(name)
-    }
-
-    /// Cache a sound made in memory: one channel (heard on both sides) or
-    /// two (left, right) of samples in -1..1 at `sample_rate` Hz. Replaces
-    /// any sound cached under `name`; one already playing plays on.
-    ///
-    /// A looping `audio_source` naming a sound that isn't cached yet stays
-    /// silent, so load before spawning the entity that plays it.
-    pub fn load_samples(
-        &mut self,
-        name: &str,
-        sample_rate: u32,
-        channels: &[&[f32]],
-    ) -> flint_core::Result<()> {
-        self.system
-            .engine
-            .load_sound_from_samples(name, sample_rate, channels)
-    }
-
-    /// Cache an encoded sound held in memory (WAV, OGG, FLAC or MP3), such
-    /// as one from `include_bytes!`. Replaces any sound cached under `name`.
-    pub fn load_bytes(&mut self, name: &str, bytes: Vec<u8>) -> flint_core::Result<()> {
-        self.system.engine.load_sound_from_bytes(name, bytes)
-    }
-
-    /// Play the cached sound `name` once. An unknown name is an error;
-    /// with no device it does nothing.
-    pub fn play(&mut self, name: &str, options: &SoundOptions) -> flint_core::Result<()> {
-        let engine = &mut self.system.engine;
-        if !engine.has_sound(name) {
-            return Err(flint_core::FlintError::AudioError(format!(
-                "Sound not cached: {name}"
-            )));
-        }
-        if !engine.is_available() {
-            return Ok(());
-        }
-        match options.at {
-            Some(at) => engine.play_oneshot_at(
-                name,
-                at,
-                options.volume,
-                options.pitch,
-                options.distances,
-                options.rolloff,
-                options.bus,
-            ),
-            None => engine
-                .play_non_spatial(name, options.volume, options.pitch, false, options.bus)
-                .map(drop),
-        }
-    }
-
-    /// Set a mixer bus's volume (linear: 0 mutes, 1 is unity). It scales
-    /// everything on the bus, scripts' sounds and `audio_source`s included,
-    /// on top of their own volumes. It stays set across scene transitions.
-    pub fn set_bus_volume(&mut self, bus: Bus, volume: f64) {
-        self.system.set_bus_volume(bus, volume);
-    }
-}
-
-/// How [`ExtensionAudio::play`] plays a sound.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SoundOptions {
-    /// Linear: 1 is the sound as made.
-    pub volume: f64,
-    /// Playback rate: 2 is an octave up and twice as fast.
-    pub pitch: f64,
-    pub bus: Bus,
-    /// Where the sound is, world units, so it pans and fades with distance
-    /// from the listener. `None` plays it flat, from nowhere.
-    pub at: Option<Vec3>,
-    /// For a placed sound, `(min, max)` from the listener: full volume
-    /// within `min`, silent past `max`.
-    pub distances: (f32, f32),
-    /// The curve between them (see [`flint_audio::engine::DEFAULT_ROLLOFF`]):
-    /// 2 holds the sound up and drops it near `max`; below 1 it falls away
-    /// soon after `min` and tails off, like a real sound in the open.
-    pub rolloff: f32,
-}
-
-impl Default for SoundOptions {
-    fn default() -> Self {
-        Self {
-            volume: 1.0,
-            pitch: 1.0,
-            bus: Bus::Sfx,
-            at: None,
-            distances: flint_audio::engine::DEFAULT_DISTANCES,
-            rolloff: flint_audio::engine::DEFAULT_ROLLOFF,
-        }
-    }
-}
-
-impl SoundOptions {
-    /// Full volume, normal pitch, on the sfx bus, from nowhere.
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn volume(self, volume: f64) -> Self {
-        Self { volume, ..self }
-    }
-    pub fn pitch(self, pitch: f64) -> Self {
-        Self { pitch, ..self }
-    }
-    pub fn bus(self, bus: Bus) -> Self {
-        Self { bus, ..self }
-    }
-    /// Place the sound at `at`.
-    pub fn at(self, at: Vec3) -> Self {
-        Self {
-            at: Some(at),
-            ..self
-        }
-    }
-    /// The falloff of a placed sound (default 1 to 25).
-    pub fn distances(self, min: f32, max: f32) -> Self {
-        Self {
-            distances: (min, max),
-            ..self
-        }
-    }
-    /// The falloff curve of a placed sound (default 2).
-    pub fn rolloff(self, rolloff: f32) -> Self {
-        Self { rolloff, ..self }
     }
 }
 
@@ -415,7 +494,7 @@ impl ExtensionGpu<'_> {
         self.upload_mesh(name, vertices, indices, material);
         if options.ray_target {
             let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
-            let mesh = flint_core::ray_mesh::RayMesh::new(&positions, indices);
+            let mesh = flint_geometry::ray_mesh::RayMesh::new(&positions, indices);
             self.renderer
                 .set_ray_mesh(name, Some(std::sync::Arc::new(mesh)));
         }
@@ -427,51 +506,11 @@ impl ExtensionGpu<'_> {
         self.renderer.remove_mesh(name)
     }
 
-    /// Grow compute grass on the game's own ground: a density mask and a
-    /// height over a world rectangle (ADR 0089). Replaces any grass loaded,
-    /// a terrain's included. Call again whenever the ground changes, and
-    /// [`set_grass_config`](Self::set_grass_config) to retune it without
-    /// re-uploading the mask. Errs only when the mask or heights don't
-    /// match their stated sizes; on a device with no compute grass it does
-    /// nothing.
-    pub fn set_grass_ground(
-        &mut self,
-        config: &flint_terrain::GrassConfig,
-        ground: &GrassGround,
-    ) -> Result<(), String> {
-        self.renderer
-            .set_grass_ground(self.device, self.queue, config, ground)
-    }
-
-    /// Change the grass's look (colours, wind, density, reach) and keep its
-    /// ground. The instance buffer grows on the next frame if it must.
-    pub fn set_grass_config(&mut self, config: flint_terrain::GrassConfig) {
-        self.renderer.set_grass_config(config);
-    }
-
-    /// Repaint part of the grass ground's mask in place (ADR 0093): the
-    /// `width × height` texels at (`x`, `y`), from `bytes`, one a texel,
-    /// row by row toward +Z. Much cheaper than a whole
-    /// [`set_grass_ground`](Self::set_grass_ground) for a small change,
-    /// such as a clearing round something placed. Errs when no ground is
-    /// set, or the rectangle runs off the mask or `bytes` is the wrong
-    /// length; on a device with no compute grass it does nothing.
-    pub fn update_grass_mask(
-        &mut self,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        self.renderer
-            .update_grass_mask(self.queue, x, y, width, height, bytes)
-    }
-
-    /// Remove the grass, whatever ground it grows on.
-    pub fn clear_grass(&mut self) {
-        self.renderer.unload_grass();
-    }
+    // Grass on the game's own ground, its config and its mask's repaints
+    // are the grass package's render feature since #1742:
+    // `gpu.renderer.feature_mut::<flint_grass::render::GrassFeature>()`'s
+    // `set_grass_ground`, `set_grass_config`, `update_grass_mask` and
+    // `unload_grass`.
 
     /// Lay a ground fog over a world rectangle (ADR 0106): each texel of
     /// the map has a floor and an amount, and the fog lies on that floor,
@@ -491,37 +530,10 @@ impl ExtensionGpu<'_> {
         self.renderer.clear_ground_fog()
     }
 
-    /// Draw water on the game's own mesh (ADR 0094): a lake at its own
-    /// level, a river stepping down a valley. It shades as the `ocean` does
-    /// (waves, Fresnel, refraction, the cel ramp, shoreline foam), with the
-    /// body's tint, wave scale and flow; fast flow foams white. Build the
-    /// mesh with [`WaterBodyMesh::lake`](crate::WaterBodyMesh::lake) or
-    /// [`river`](crate::WaterBodyMesh::river), or supply your own. Replaces
-    /// any body set with this `id`. Errs when the mesh's indices are bad.
-    pub fn set_water_body(
-        &mut self,
-        id: &str,
-        mesh: &crate::WaterBodyMesh,
-        look: crate::WaterBodyLook,
-    ) -> Result<(), String> {
-        self.renderer.set_water_body(self.device, id, mesh, look)
-    }
-
-    /// Change a water body's look and keep its mesh. Returns whether it existed.
-    pub fn set_water_body_look(&mut self, id: &str, look: crate::WaterBodyLook) -> bool {
-        self.renderer.set_water_body_look(id, look)
-    }
-
-    /// Remove the water body set with `id`. Returns whether it existed.
-    pub fn remove_water_body(&mut self, id: &str) -> bool {
-        self.renderer.remove_water_body(id)
-    }
-
-    /// Remove every water body the game set (a scene's `water_body`
-    /// components stay).
-    pub fn clear_water_bodies(&mut self) {
-        self.renderer.clear_water_bodies();
-    }
+    // Water on the game's own mesh (ADR 0094) is the ocean package's since
+    // #1741: `renderer.feature_mut::<flint_ocean::render::OceanFeature>()`
+    // and its `set_body`, `set_body_look`, `remove_body`, `clear_bodies`,
+    // with the mesh built by `flint_player::WaterBodyMesh` as before.
 }
 
 /// How a runtime mesh takes part beyond being drawn, for
@@ -636,35 +648,6 @@ pub(crate) fn dispatch_key(extensions: &mut [Box<dyn PlayerExtension>], key: &Ke
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn an_extension_loads_and_plays_sounds_made_in_memory() {
-        use flint_runtime::RuntimeSystem;
-        // As the player does at scene load: the listener placed sounds need.
-        let mut system = AudioSystem::new();
-        system.initialize(&mut FlintWorld::new()).unwrap();
-        let mut audio = ExtensionAudio::new(&mut system);
-        let click: Vec<f32> = (0..200).map(|i| 1.0 - i as f32 / 200.0).collect();
-        audio.load_samples("click", 44_100, &[&click]).unwrap();
-        assert!(audio.has_sound("click"));
-        // Flat and placed, with or without a device.
-        audio
-            .play("click", &SoundOptions::new().volume(0.5).pitch(1.3))
-            .unwrap();
-        let placed = SoundOptions::new()
-            .at(Vec3::new(4.0, 0.0, 2.0))
-            .distances(2.0, 80.0)
-            .rolloff(0.7)
-            .bus(Bus::Music);
-        assert_eq!(placed.distances, (2.0, 80.0));
-        assert_eq!(placed.rolloff, 0.7);
-        assert_eq!(SoundOptions::new().rolloff, 2.0);
-        audio.play("click", &placed).unwrap();
-        assert!(audio.play("missing", &SoundOptions::new()).is_err());
-        audio.set_bus_volume(Bus::Sfx, 0.25);
-        // Scripts and audio_sources read the same cache.
-        assert!(system.engine.has_sound("click"));
-    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 

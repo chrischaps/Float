@@ -3,17 +3,77 @@
 use crate::types::{
     AlphaMode, ImportResult, ImportedChannel, ImportedJoint, ImportedKeyframe, ImportedMaterial,
     ImportedMesh, ImportedNode, ImportedNodeChannel, ImportedNodeClip, ImportedSkeletalClip,
-    ImportedSkeleton, ImportedTexture, JointProperty,
+    ImportedSkeleton, ImportedTexture, JointProperty, LodBand,
 };
 use flint_asset::{AssetMeta, AssetType};
 use flint_core::{vfs, ContentHash, FlintError, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Imports kept by path while [`memoize_imports`] is on.
+static MEMO: std::sync::Mutex<Option<HashMap<PathBuf, ImportResult>>> = std::sync::Mutex::new(None);
+
+/// Keep every import in memory, by path, and hand out copies (#329), or
+/// (`false`) drop them and decode each time again. For a process that
+/// loads the same files over and over and knows they won't change under
+/// it: `flint goldens` renders dozens of cases that share a few
+/// models, and decoding a model's textures is most of a debug build's
+/// time a case. Off by default; a watcher reloading a file must not get
+/// its old copy.
+pub fn memoize_imports(on: bool) {
+    *MEMO.lock().unwrap_or_else(|e| e.into_inner()) = on.then(HashMap::new);
+}
+
 /// Import a glTF or GLB file
 pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
     let path = path.as_ref();
-    let (document, buffers, images) = import_via_vfs(path)
+    {
+        let memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        match memo.as_ref() {
+            None => drop(memo),
+            Some(kept) => {
+                if let Some(hit) = kept.get(path) {
+                    return Ok(hit.clone());
+                }
+                drop(memo);
+                let result = decode_gltf(path, Images::Decode)?;
+                if let Some(kept) = MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    kept.insert(path.to_path_buf(), result.clone());
+                }
+                return Ok(result);
+            }
+        }
+    }
+    decode_gltf(path, Images::Decode)
+}
+
+/// A glTF or GLB file's meshes and nodes, without decoding its images:
+/// what a collider or a bounds query needs, for a fraction of the time
+/// (decoding textures is most of an import). `textures` is empty; the
+/// materials still name theirs. A file [`memoize_imports`] already holds
+/// is that whole import.
+pub fn import_gltf_geometry<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
+    let path = path.as_ref();
+    if let Some(kept) = MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(hit) = kept.get(path) {
+            return Ok(hit.clone());
+        }
+    }
+    decode_gltf(path, Images::Skip)
+}
+
+/// Whether an import decodes the file's images.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Images {
+    Decode,
+    Skip,
+}
+
+fn decode_gltf(path: &Path, images: Images) -> Result<ImportResult> {
+    // A model's import, by file: the parse, its buffers and (unless
+    // skipped) the decode of its images (#1096)
+    flint_core::scope!("import_model", path);
+    let (document, buffers, images) = import_via_vfs(path, images)
         .map_err(|e| FlintError::ImportError(format!("Failed to import glTF: {}", e)))?;
 
     let hash = ContentHash::from_file(path)
@@ -56,7 +116,9 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
         document.scenes().flat_map(|scene| scene.nodes()).collect();
 
     // Recursive helper: extract a node and all its children
+    #[allow(clippy::too_many_arguments)]
     fn walk_node(
+        source: &Path,
         node: &gltf::Node,
         buffers: &[gltf::buffer::Data],
         node_skin_map: &HashMap<usize, usize>,
@@ -88,7 +150,20 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
                 .map(String::from)
                 .unwrap_or_else(|| node_name.clone());
 
+            // A level of detail authored as `extras.flint_lod`, on a primitive
+            // or on its mesh. Primitives let one mesh (one node, one entity)
+            // carry every level of a model, so the levels cost no extra
+            // entities: a node per level would be expanded into a child each.
+            let band_in = |extras: &gltf::json::Extras| {
+                extras
+                    .as_ref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+                    .and_then(|extras| LodBand::from_extras(&extras))
+            };
+            let mesh_lod = band_in(mesh.extras());
+
             for primitive in mesh.primitives() {
+                let lod = band_in(primitive.extras()).or(mesh_lod);
                 let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
 
                 let positions: Vec<[f32; 3]> = reader
@@ -106,10 +181,29 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
                     .map(|iter| iter.into_f32().collect())
                     .unwrap_or_default();
 
-                let indices: Vec<u32> = reader
-                    .read_indices()
-                    .map(|iter| iter.into_u32().collect())
-                    .unwrap_or_default();
+                // glTF 2.0 lets a primitive leave out `indices`: it is then
+                // drawn from its vertices in order. Give it that list, so
+                // every draw path gets real indices (#1342).
+                let indices: Vec<u32> = match reader.read_indices() {
+                    Some(iter) => iter.into_u32().collect(),
+                    None => (0..positions.len() as u32).collect(),
+                };
+
+                // Nothing to draw: no vertices, or fewer than three indices.
+                // Said here, with the file's name, rather than left to panic
+                // in the first pass that binds an empty index buffer.
+                // (The rule is `ImportedMesh::has_triangles`.)
+                if positions.is_empty() || indices.len() < 3 {
+                    tracing::warn!(
+                        "{}: mesh '{}' primitive {} has no triangle ({} vertices, {} indices); skipped",
+                        source.display(),
+                        mesh_name,
+                        primitive.index(),
+                        positions.len(),
+                        indices.len()
+                    );
+                    continue;
+                }
 
                 let material_index = primitive.material().index();
 
@@ -132,6 +226,7 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
                     joint_indices,
                     joint_weights,
                     skin_index,
+                    lod,
                 });
                 mesh_primitive_indices.push(prim_index);
             }
@@ -155,6 +250,7 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
             .children()
             .map(|child| {
                 walk_node(
+                    source,
                     &child,
                     buffers,
                     node_skin_map,
@@ -173,6 +269,7 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
 
     for root_node in &scene_root_nodes {
         let idx = walk_node(
+            path,
             root_node,
             &buffers,
             &node_skin_map,
@@ -183,6 +280,10 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
         );
         root_nodes.push(idx);
     }
+
+    // `LOD_0`, `LOD_1`, ... at the root are one model's levels, not parts:
+    // band them so one draws at a time (#193).
+    crate::lod_chain::band_lod_chain(&mut meshes, &imported_nodes, &root_nodes);
 
     // Name each texture the same way the material references below do
     // (`texture_name`), so embedded textures resolve by name after upload.
@@ -228,21 +329,21 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
         let metallic = pbr.metallic_factor();
         let roughness = pbr.roughness_factor();
 
-        let base_color_texture = pbr.base_color_texture().map(|info| {
-            texture_name(info.texture())
-        });
+        let base_color_texture = pbr
+            .base_color_texture()
+            .map(|info| texture_name(info.texture()));
 
-        let normal_texture = material.normal_texture().map(|info| {
-            texture_name(info.texture())
-        });
+        let normal_texture = material
+            .normal_texture()
+            .map(|info| texture_name(info.texture()));
 
-        let metallic_roughness_texture = pbr.metallic_roughness_texture().map(|info| {
-            texture_name(info.texture())
-        });
+        let metallic_roughness_texture = pbr
+            .metallic_roughness_texture()
+            .map(|info| texture_name(info.texture()));
 
-        let emissive_texture = material.emissive_texture().map(|info| {
-            texture_name(info.texture())
-        });
+        let emissive_texture = material
+            .emissive_texture()
+            .map(|info| texture_name(info.texture()));
 
         let alpha_mode = match material.alpha_mode() {
             gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
@@ -266,6 +367,7 @@ pub fn import_gltf<P: AsRef<Path>>(path: P) -> Result<ImportResult> {
             emissive_strength: material.emissive_strength().unwrap_or(1.0),
             emissive_texture,
             vertex_emission: false,
+            double_sided: material.double_sided(),
         });
     }
 
@@ -346,6 +448,14 @@ fn extract_skeletons(
 ) -> Vec<ImportedSkeleton> {
     let mut skeletons = Vec::new();
 
+    let nodes: Vec<gltf::Node> = document.nodes().collect();
+    let mut node_parent: HashMap<usize, usize> = HashMap::new();
+    for node in &nodes {
+        for child in node.children() {
+            node_parent.insert(child.index(), node.index());
+        }
+    }
+
     for skin in document.skins() {
         let skin_name = skin
             .name()
@@ -375,8 +485,10 @@ fn extract_skeletons(
                 .map(String::from)
                 .unwrap_or_else(|| format!("joint_{}", joint_idx));
 
-            // Find parent: walk up the glTF node tree and check if the parent is also a joint
-            let parent = find_parent_joint(document, node.index(), &node_to_joint);
+            // Walk up to the nearest ancestor that is a joint, keeping the
+            // non-joint nodes passed on the way (#294).
+            let (parent, parent_offset) =
+                find_parent_joint(&node_parent, &nodes, node.index(), &node_to_joint);
 
             let ibm = ibms.get(joint_idx).copied().unwrap_or_else(identity_4x4);
             let (rest_translation, rest_rotation, rest_scale) = node.transform().decomposed();
@@ -389,6 +501,7 @@ fn extract_skeletons(
                 rest_translation,
                 rest_rotation,
                 rest_scale,
+                parent_offset,
             });
         }
 
@@ -401,22 +514,46 @@ fn extract_skeletons(
     skeletons
 }
 
-/// Find the parent joint index for a given node, if the parent is within the skin's joint set
+/// The nearest ancestor of `node_index` that is one of the skin's joints,
+/// and the transform of the non-joint nodes between the two (or between the
+/// node and the scene root when no ancestor is a joint), `None` when that is
+/// identity. See `ImportedJoint::parent_offset`.
 fn find_parent_joint(
-    document: &gltf::Document,
+    node_parent: &HashMap<usize, usize>,
+    nodes: &[gltf::Node],
     node_index: usize,
     node_to_joint: &HashMap<usize, usize>,
-) -> Option<usize> {
-    // Walk all nodes to find the parent of node_index
-    for node in document.nodes() {
-        for child in node.children() {
-            if child.index() == node_index {
-                // Found the parent node — check if it's a joint
-                return node_to_joint.get(&node.index()).copied();
-            }
+) -> (Option<usize>, Option<[[f32; 4]; 4]>) {
+    let identity = identity_4x4();
+    let mut offset: Option<[[f32; 4]; 4]> = None;
+    let mut cur = node_parent.get(&node_index).copied();
+    // A parent map from a valid glTF is a forest; the bound stops a cycle.
+    for _ in 0..nodes.len() {
+        let Some(index) = cur else { break };
+        if let Some(&joint) = node_to_joint.get(&index) {
+            return (Some(joint), offset);
+        }
+        let m = nodes[index].transform().matrix();
+        if m != identity {
+            offset = Some(match offset {
+                Some(below) => mat4_mul(&m, &below),
+                None => m,
+            });
+        }
+        cur = node_parent.get(&index).copied();
+    }
+    (None, offset)
+}
+
+/// Multiply two column-major 4x4 matrices (`m[col][row]`).
+fn mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = (0..4).map(|k| a[k][row] * b[col][k]).sum();
         }
     }
-    None
+    out
 }
 
 /// Extract skeletal animation clips from glTF animations
@@ -673,8 +810,8 @@ fn build_keyframes(
 ) -> Vec<ImportedKeyframe> {
     if interpolation == "CUBICSPLINE" {
         if outputs.len() < timestamps.len() * 3 {
-            eprintln!(
-                "warning: CUBICSPLINE sampler has {} outputs for {} timestamps (expected {}); treating as LINEAR",
+            tracing::warn!(
+                "CUBICSPLINE sampler has {} outputs for {} timestamps (expected {}); treating as LINEAR",
                 outputs.len(),
                 timestamps.len(),
                 timestamps.len() * 3
@@ -711,6 +848,7 @@ fn build_keyframes(
 /// `data:` URIs and buffer views never touch a file, so gltf decodes those.
 fn import_via_vfs(
     path: &Path,
+    decode_images: Images,
 ) -> gltf::Result<(
     gltf::Document,
     Vec<gltf::buffer::Data>,
@@ -745,7 +883,12 @@ fn import_via_vfs(
     }
 
     let mut images = Vec::new();
-    for img in document.images() {
+    let wanted = if decode_images == Images::Decode {
+        document.images().len()
+    } else {
+        0
+    };
+    for img in document.images().take(wanted) {
         let data = match img.source() {
             gltf::image::Source::Uri { uri, mime_type } if !uri.starts_with("data:") => {
                 let encoded = read_uri(base, uri)?;
@@ -861,6 +1004,48 @@ fn texture_name(texture: gltf::Texture<'_>) -> String {
 mod tests {
     use super::*;
 
+    /// While the memo is on (#329) a path decodes once, even if the file
+    /// changes under it; off, every import reads the file again.
+    #[test]
+    fn memoized_imports_decode_a_path_once() {
+        let gltf = |name: &str| {
+            format!(
+                r#"{{ "asset": {{ "version": "2.0" }}, "materials": [{{ "name": "{name}" }}] }}"#
+            )
+        };
+        let path = std::env::temp_dir().join(format!("flint-memo-{}.gltf", std::process::id()));
+        let material = |path: &Path| import_gltf(path).unwrap().materials[0].name.clone();
+        std::fs::write(&path, gltf("first")).unwrap();
+        memoize_imports(true);
+        let first = material(&path);
+        std::fs::write(&path, gltf("second")).unwrap();
+        let kept = material(&path);
+        memoize_imports(false);
+        let fresh = material(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((first.as_str(), kept.as_str()), ("first", "first"));
+        assert_eq!(fresh, "second");
+    }
+
+    /// glTF `doubleSided` reaches the material (#623), and a material that
+    /// doesn't say stays single-sided, glTF's default. The fixture is
+    /// `tools/test-models/double_sided_card.py`'s.
+    #[test]
+    fn double_sided_is_read() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/models/DoubleSidedCard.glb"
+        );
+        let model = import_gltf(path).unwrap();
+        let sides: Vec<_> = model
+            .materials
+            .iter()
+            .map(|m| (m.name.as_str(), m.double_sided))
+            .collect();
+        assert_eq!(sides, [("two_sided", true), ("one_sided", false)]);
+        assert!(!ImportedMaterial::default().double_sided);
+    }
+
     /// A material with painted-on lights keeps its emissive map's name, the
     /// same name the texture is imported under, so the renderer can find it.
     #[test]
@@ -942,5 +1127,98 @@ mod tests {
             (2, 1)
         );
         assert_eq!(percent_decode("a%2fb%zz%"), "a/b%zz%");
+    }
+
+    /// A collider's triangles (#729): the geometry read skips the images,
+    /// and each node's triangles are placed by its chain of transforms.
+    #[test]
+    fn the_triangles_are_placed_by_their_nodes_and_no_image_is_decoded() {
+        use flint_core::vfs::MemorySource;
+        use std::sync::Arc;
+
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let bin: Vec<u8> = positions
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        // The same triangle twice: as it is, and under a parent moved 10 up
+        // whose child is scaled 2 and turned a quarter about Z
+        let gltf = r#"{
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1] }],
+            "nodes": [
+                { "name": "plain", "mesh": 0 },
+                { "name": "lifted", "translation": [0, 10, 0], "children": [2] },
+                { "name": "turned", "mesh": 0, "scale": [2, 2, 2],
+                  "rotation": [0, 0, 0.70710678, 0.70710678] }
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "buffers": [{ "uri": "tri.bin", "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+            }],
+            "images": [{ "uri": "missing.png" }],
+            "textures": [{ "source": 0 }]
+        }"#;
+        let mut bundle = MemorySource::new();
+        bundle.insert("models/tri.gltf", gltf);
+        bundle.insert("models/tri.bin", bin);
+        let bundle = Arc::new(bundle);
+        // The image isn't there: a full import fails, the geometry doesn't
+        // read it
+        assert!(vfs::scoped(bundle.clone(), || import_gltf("models/tri.gltf")).is_err());
+        let result = vfs::scoped(bundle, || import_gltf_geometry("models/tri.gltf")).unwrap();
+        assert!(result.textures.is_empty());
+
+        let (points, triangles) = result.triangles();
+        assert_eq!(triangles.len(), 2);
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        let placed: Vec<[f32; 3]> = triangles
+            .iter()
+            .flat_map(|t| t.map(|i| points[i as usize]))
+            .collect();
+        let expect = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            // x axis turned to +y, scaled 2, lifted 10
+            [0.0, 10.0, 0.0],
+            [0.0, 12.0, 0.0],
+            [-2.0, 10.0, 0.0],
+        ];
+        for p in expect {
+            assert!(placed.iter().any(|q| near(*q, p)), "{p:?} in {placed:?}");
+        }
+    }
+
+    /// A primitive with no `indices` (#1342): glTF draws it from its
+    /// vertices in order, so its index list is `0..n`, not empty, and a
+    /// primitive with no whole triangle is skipped rather than handed to
+    /// the renderer as an empty index buffer. The fixture is
+    /// `tools/test-models/unindexed.py`'s.
+    #[test]
+    fn a_primitive_with_no_indices_is_read_in_vertex_order() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/models/Unindexed.glb"
+        );
+        let result = import_gltf(path).unwrap();
+
+        // The card's six vertices, two triangles; the two-vertex primitive
+        // beside it is gone
+        assert_eq!(result.meshes.len(), 1, "{:?}", result.meshes);
+        let card = &result.meshes[0];
+        assert_eq!(card.positions.len(), 6);
+        assert_eq!(card.indices, (0..6).collect::<Vec<u32>>());
+        assert!(card.has_triangles());
+        assert_eq!(result.nodes[0].mesh_primitive_indices, [0]);
+
+        // And a collider reads the same two triangles
+        let (_, triangles) = result.triangles();
+        assert_eq!(triangles, [[0, 1, 2], [3, 4, 5]]);
     }
 }

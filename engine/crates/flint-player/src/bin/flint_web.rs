@@ -13,9 +13,12 @@
 //! the browser; when one lands the vfs grows and the player loads the sounds
 //! it couldn't find at start.
 //!
-//! Query string (all optional):
-//!   game=<id>       a game on play.chaps.dev (#103): the bundle at
-//!                   games/<id>/<id>.flintpack, which the site's deploy packs
+//! Query string (all optional). The options the desktop shares are read by
+//! `flint_player::PlayOptions::from_query` (#1142), with the desktop's
+//! readers; a value that doesn't read is a console warning and the default
+//! plays:
+//!   game=<id>       a game `flint export web` packed (#103, #106): the bundle
+//!                   at games/<id>/<id>.flintpack
 //!   bundle=<url>    a .flintpack, relative to the page (wins over game)
 //!   scene=<path>    with bundle: a scene inside it instead of the manifest's;
 //!                   without: a scene TOML fetched from <url> (default: the
@@ -27,14 +30,30 @@
 //!                   that scale instead, whatever the DPR (`scale=1` is
 //!                   native); `auto` keeps the cap and steps under it when
 //!                   frames run over budget for seconds
+//!   quality=k=v,... quality settings over msaa and scale (FlintKart#55), as
+//!                   flint-player's --quality: `quality=shadow_cascades=1,ssao=0`
+//!                   (comma-separated; scripts change them with set_quality)
+//!   style=<word>    a style over the scene's post-processing, as
+//!                   flint-player's --style (#328): `style=ascii:cell=12`;
+//!                   repeat the key for more (`style=ascii&style=invert`),
+//!                   kept through scene transitions
 //!   width=, height= fix the canvas to this many CSS pixels instead of the page
+//!   hdr_output=on   an HDR canvas (#1356: `rgba16float` with extended tone
+//!                   mapping) where the browser offers one and the display
+//!                   is HDR; Chrome does, Firefox 159 doesn't (`force` skips
+//!                   the display check)
 //!   frame_step=<s>  step game time exactly s per frame (`--frame-step`)
+//!   seed=<n>        seed scripts' random() (`--seed`, #635); frame_step
+//!                   seeds it too, as the player's --frame-step does
 //!   hold_at=<s>     stop game time at s seconds, for a screenshot of an
 //!                   exact moment (with frame_step; `PlayerApp::hold_at`)
 //!   perf=1|cpu      the perf readout in a corner (#120): frame times over
 //!                   the last 10 s, each phase's CPU time, each pass's GPU
 //!                   time where the adapter has timestamp-query (`cpu`
 //!                   leaves GPU timing off), and a line to copy
+//!   scissor=0       per-entity styles draw their whole frame instead of
+//!                   only their entities' (`FLINT_STYLE_SCISSOR=0`), to
+//!                   measure what the scissor saves (#385, #538)
 //!   fps=30|60|auto|native  which refreshes are drawn (#140). A rate is
 //!                   drawn as a whole number of refreshes (30 is every
 //!                   other at 60 Hz, every fourth at 120); `auto` draws
@@ -42,9 +61,20 @@
 //!                   the rate they do hold when they don't; `native` draws
 //!                   every refresh unpaced. Default: `auto` where the
 //!                   primary pointer is a finger, `native` elsewhere
+//!   begin=auto      lift the Begin gate as soon as it's ready, with no
+//!                   click (#381): for a measuring driver (tools/web-perf).
+//!                   With no gesture the browser refuses the pointer lock,
+//!                   and sound starts only where autoplay is allowed
 //!   loop=poll       run winit's loop flat out (`ControlFlow::Poll`), as
 //!                   before #121, to compare against; the default draws once
 //!                   per `requestAnimationFrame`
+//!   scope_bench=1   in a build with the scope recorder (`--features trace`),
+//!                   time a scope at start, before the game plays
+//!                   (`flint_core::profile::cost`, #1266): the line goes to
+//!                   the console and the numbers to `window.flintScopeCost`,
+//!                   which `tools/web-perf/run.mjs` keeps. The page then
+//!                   plays without the recorder, since the bench's records
+//!                   would fill its ring
 //!
 //! Build and serve from `crates/flint-player`:
 //!   trunk serve            # http://127.0.0.1:8080
@@ -57,6 +87,10 @@ fn main() {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The launcher (ADR 0137 decision 5, #1552): every package this build
+    // has, as the desktop player's stock list (a game's own list on the web
+    // is Phase 3, #1537)
+    flint_player::packages::launch(&flint_player::packages::stock());
     web::run();
 }
 
@@ -65,7 +99,7 @@ mod web {
     use flint_core::bundle::{self, Bundle, LateBundle};
     use flint_core::vfs::{self, MemorySource};
     use flint_ecs::FlintWorld;
-    use flint_player::{PlayerApp, WEB_CANVAS_ID};
+    use flint_player::{PlayOptions, PlayerApp, Query, WEB_CANVAS_ID};
     use flint_scene::SceneFile;
     use flint_schema::SchemaRegistry;
     use std::sync::Arc;
@@ -81,73 +115,70 @@ mod web {
     /// The scene a bare page plays, copied next to it by trunk (index.html).
     const DEFAULT_SCENE: &str = "scenes/web_first_light.scene.toml";
 
-    /// What `main.rs` takes from clap, read from the query string.
+    /// What `main.rs` takes from clap, read from the query string: the
+    /// options every host shares (`flint_player::PlayOptions`, #1142) and
+    /// the page's own keys.
     struct WebArgs {
+        /// msaa, scale, quality, style, touch, frame_step, seed, hold_at,
+        /// fps, perf, mix, hdr_output, skip_pass and repeat_pass
+        options: PlayOptions,
+        /// The values that didn't read, each a console warning
+        problems: Vec<String>,
         bundle: Option<String>,
         scene: Option<String>,
-        msaa: u32,
-        render_scale: flint_player::RenderScaleSetting,
         size: Option<(u32, u32)>,
-        frame_step: Option<f64>,
-        hold_at: Option<f64>,
-        /// `Some(gpu)`: show the perf readout, timing the GPU too when true.
-        perf: Option<bool>,
         /// `loop=poll`: the old flat-out loop, for comparison (#121).
         poll: bool,
-        /// `touch=always|never`: the on-screen touch controls (#133).
-        touch: flint_runtime::TouchControlsMode,
-        /// `fps=`: which refreshes are drawn (#140).
-        fps: flint_player::FrameRateSetting,
+        /// `begin=auto`: lift the gate without a click (#381).
+        begin_auto: bool,
+        /// `gpu_labels=1|groups|0`: name the frame for a GPU debugger, as
+        /// `FLINT_GPU_LABELS` does natively (#1083); none by default, so a
+        /// frame makes no WebGPU call more.
+        gpu_labels: Option<flint_render::gpu_labels::GpuLabels>,
+        /// `scissor=0`: per-entity styles draw their whole frame, as
+        /// `FLINT_STYLE_SCISSOR=0` does natively, to measure what the
+        /// scissor saves in a browser (#538).
+        scissor: Option<bool>,
+        /// `scope_bench=1`: time a scope before the game plays (#1266).
+        scope_bench: bool,
     }
 
     impl WebArgs {
         fn from_query() -> Self {
-            let params = web_sys::window()
+            let search = web_sys::window()
                 .and_then(|w| w.location().search().ok())
-                .and_then(|q| web_sys::UrlSearchParams::new_with_str(&q).ok());
-            let get = |key: &str| params.as_ref().and_then(|p| p.get(key));
+                .unwrap_or_default();
+            let query = Query::parse(&search);
+            let (mut options, problems) = PlayOptions::from_query(&query);
+            // `fps=` unsaid: every refresh paced on a phone, unpaced elsewhere
+            options.frame_rate.get_or_insert_with(|| {
+                if flint_player::web_coarse_pointer() {
+                    flint_player::FrameRateSetting::Auto
+                } else {
+                    flint_player::FrameRateSetting::Native
+                }
+            });
+            let get = |key: &str| query.get(key).filter(|v| !v.is_empty());
             let num = |key: &str| get(key).and_then(|v| v.parse::<u32>().ok());
-            let secs = |key: &str| {
-                get(key)
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .filter(|s| s.is_finite() && *s >= 0.0)
-            };
             Self {
+                options,
+                problems,
                 bundle: get("bundle")
-                    .filter(|b| !b.is_empty())
-                    .or_else(|| get("game").as_deref().and_then(game_bundle)),
-                scene: get("scene").filter(|s| !s.is_empty()),
-                msaa: num("msaa").filter(|&m| m == 1 || m == 4).unwrap_or(1),
-                render_scale: get("scale")
-                    .and_then(|v| flint_player::RenderScaleSetting::web().parse(&v))
-                    .unwrap_or_else(flint_player::RenderScaleSetting::web),
+                    .map(str::to_string)
+                    .or_else(|| get("game").and_then(game_bundle)),
+                scene: get("scene").map(str::to_string),
                 size: num("width").zip(num("height")),
-                frame_step: secs("frame_step").filter(|s| *s > 0.0),
-                hold_at: secs("hold_at"),
-                perf: get("perf").and_then(|v| match v.as_str() {
-                    "cpu" => Some(false),
-                    "0" => None,
-                    _ => Some(true),
-                }),
-                poll: get("loop").as_deref() == Some("poll"),
-                touch: get("touch")
-                    .and_then(|v| flint_runtime::TouchControlsMode::parse(&v))
-                    .unwrap_or_default(),
-                fps: get("fps")
-                    .and_then(|v| flint_player::FrameRateSetting::parse(&v))
-                    .unwrap_or_else(|| {
-                        if flint_player::web_coarse_pointer() {
-                            flint_player::FrameRateSetting::Auto
-                        } else {
-                            flint_player::FrameRateSetting::Native
-                        }
-                    }),
+                poll: query.get("loop") == Some("poll"),
+                begin_auto: query.get("begin") == Some("auto"),
+                gpu_labels: flint_render::gpu_labels::GpuLabels::parse(query.get("gpu_labels")),
+                scissor: query.get("scissor").map(|v| v != "0"),
+                scope_bench: get("scope_bench").is_some_and(|v| v != "0"),
             }
         }
     }
 
-    /// Where play.chaps.dev keeps a game's bundle (`tools/play-site/build.py`
-    /// packs each one there). An id is a bundle name: lowercase letters,
+    /// Where `flint export web` keeps a game's bundle (#106; play.chaps.dev's
+    /// build, chrischaps/play.chaps.dev, packs each one there). An id is a bundle name: lowercase letters,
     /// digits, `-` and `_`, so a query can't point outside `games/`.
     fn game_bundle(id: &str) -> Option<String> {
         let ok = !id.is_empty()
@@ -178,11 +209,32 @@ mod web {
         world: FlintWorld,
         scene_file: SceneFile,
         scene_path: String,
-        schemas: Vec<String>,
+        schemas: flint_core::project::SchemaDirs,
+        /// What the scene was loaded with: the compiled-in engine schemas
+        /// under the bundle's. The player keeps it for transitions (#683).
+        registry: SchemaRegistry,
     }
 
     async fn start() -> Result<(), String> {
         let args = WebArgs::from_query();
+        // A value that doesn't read is said and played without: a page has
+        // no command line to refuse it to (#1142)
+        for problem in &args.problems {
+            web_sys::console::warn_1(&format!("[flint-web] ?{problem}").into());
+        }
+        // `?perf=1`: the start-up's load report (#1092), from the page's
+        // first line here to the first frame, printed to the console. The
+        // fetches and the device's promise are waits no stage names.
+        if args.options.perf.is_some() {
+            flint_core::load_report::begin(flint_core::load_report::LoadKind::Start, "");
+        }
+        // Before the renderer reads it
+        if let Some(level) = args.gpu_labels {
+            flint_render::gpu_labels::set_level(level);
+        }
+        if let Some(on) = args.scissor {
+            flint_render::stylize::set_scissor_enabled(on);
+        }
         if let Some((w, h)) = args.size {
             fix_canvas_size(w, h);
         }
@@ -227,26 +279,75 @@ mod web {
             None,
             loaded.scene_file.scene.input_config.clone(),
         );
-        app.msaa_sample_count = args.msaa;
-        app.render_scale = args.render_scale;
-        app.input.touch_controls_mut().set_mode(args.touch);
-        app.clock.frame_step = args.frame_step;
-        app.hold_at = args.hold_at;
-        app.set_frame_rate(args.fps);
-        if let Some(gpu) = args.perf {
-            app.enable_perf(gpu);
+        // Msaa, scale, quality, styles, touch, frame step and seed, hold,
+        // fps, perf and the mix: the same call as the desktop's flags (#1142).
+        // A style word the scene's user styles don't know yet is a console
+        // warning at init, once they register (#274)
+        let perf = args.options.perf.is_some();
+        args.options.apply(&mut app);
+        // `?scope_bench=1`: what a scope costs in this browser (#1266),
+        // before anything plays. Otherwise the scope recorder's look-back,
+        // which the readout's Save trace downloads (#1097), in a build that
+        // has the recorder
+        if args.scope_bench {
+            scope_bench();
+        } else if perf && flint_core::profile::COMPILED_IN {
+            app.trace_scopes(flint_player::TraceSetup::default());
         }
         app.apply_scene_settings(&loaded.scene_file);
-        app.set_schema_paths(loaded.schemas);
+        app.set_schemas(loaded.registry, loaded.schemas);
         app.set_event_proxy(event_loop.create_proxy());
         // Returns at once: the browser drives the loop from here on.
         event_loop.spawn_app(app);
-        open_gate(&title, line.as_deref().unwrap_or(""));
+        // Begin waits for the first frames: the browser builds their
+        // pipelines, and the page gets no frame for seconds meanwhile, in
+        // Firefox and Chrome alike (#1349). Behind the gate that costs nothing.
+        let line = line.unwrap_or_default();
+        let auto = args.begin_auto;
+        let gate_title = title.clone();
+        flint_player::web_when_first_frames_shown(move |shown| match shown {
+            Ok(()) => open_gate(&gate_title, &line, auto),
+            Err(e) => status(&format!("couldn't start: {e}")),
+        });
 
         for (source, parts, base) in late {
             fetch_late_bundles(source, parts, base, title.clone());
         }
         Ok(())
+    }
+
+    /// Time a scope here (`flint_core::profile::cost`, ADR 0128's table
+    /// measured in the browser, #1266): the line to the console, the
+    /// numbers and whether the page is cross-origin isolated (which decides
+    /// how coarse `performance.now()` is) to `window.flintScopeCost`.
+    fn scope_bench() {
+        let Some(cost) = flint_core::profile::cost::measure(100.0, 5) else {
+            web_sys::console::warn_1(
+                &"[flint-web] ?scope_bench: this build has no scope recorder (trunk build --features trace)".into(),
+            );
+            return;
+        };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let isolated = js_sys::Reflect::get(&window, &"crossOriginIsolated".into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let line = format!(
+            "[flint-web] scope bench ({}cross-origin isolated): {}",
+            if isolated { "" } else { "not " },
+            cost.line()
+        );
+        web_sys::console::info_1(&line.into());
+        let mut json = serde_json::to_value(&cost).unwrap_or_default();
+        if let Some(map) = json.as_object_mut() {
+            map.insert("cross_origin_isolated".into(), isolated.into());
+            map.insert("line".into(), cost.line().into());
+        }
+        if let Ok(value) = js_sys::JSON::parse(&json.to_string()) {
+            let _ = js_sys::Reflect::set(&window, &"flintScopeCost".into(), &value);
+        }
     }
 
     /// Fetch the main bundle, make it the file system, and load its scene.
@@ -280,30 +381,33 @@ mod web {
         // The engine's schemas are compiled in; the bundle's own (its engine
         // subtree's, then the game's) load over them, as `--schemas` does.
         let mut registry = engine_registry()?;
-        let mut schemas = manifest.schemas.clone();
-        for dir in flint_schema::discover_schema_dirs(&scene_path) {
-            let dir = vfs::normalize(&dir);
-            if !schemas.contains(&dir) {
-                schemas.push(dir);
-            }
+        // Only the packages this player has (#1529): a bundle may pack
+        // one the build or the launcher left out
+        let schemas =
+            flint_player::packages::built_schema_dirs(flint_core::project::host_schema_dirs(
+                &manifest.schemas,
+                Some(std::path::Path::new(&scene_path)),
+            ));
+        for dir in &schemas.dirs {
+            registry
+                .load_directory(dir)
+                .map_err(|e| format!("schemas {}: {e}", dir.display()))?;
         }
-        for dir in &schemas {
-            if vfs::is_dir(dir) {
-                registry
-                    .load_directory(dir)
-                    .map_err(|e| format!("schemas {dir}: {e}"))?;
-            }
-        }
+        // What it lacks is the player's line to name (#1601)
+        flint_player::packages::mark_built_without(&mut registry);
 
         status(&format!("loading {scene_path}"));
-        let (world, scene_file) = flint_scene::load_scene(&scene_path, &registry)
+        let (world, mut scene_file) = flint_scene::load_scene(&scene_path, &registry)
             .map_err(|e| format!("{scene_path}: {e}"))?;
+        flint_player::settle_scene(&mut scene_file, std::path::Path::new(&scene_path))
+            .map_err(|e| e.to_string())?;
         Ok((
             Loaded {
                 world,
                 scene_file,
                 scene_path,
                 schemas,
+                registry,
             },
             source,
             manifest.late,
@@ -321,7 +425,8 @@ mod web {
             world,
             scene_file,
             scene_path: url.to_string(),
-            schemas: Vec::new(),
+            schemas: Default::default(),
+            registry,
         })
     }
 
@@ -372,15 +477,30 @@ mod web {
 
     fn engine_registry() -> Result<SchemaRegistry, String> {
         let mut registry = SchemaRegistry::new();
-        for toml in engine_schemas::COMPONENTS {
+        // The kernel's, then each package's the run has (#1529): the build
+        // carries only its packages', and a launcher may list fewer. A
+        // package's part with another (#1863) is under `<name>+<other>`:
+        // it loads when the run has both
+        let ours = |package: &&(&str, &str)| {
+            package
+                .0
+                .split('+')
+                .all(|name| !flint_player::packages::lacks(name))
+        };
+        for (_, toml) in engine_schemas::COMPONENTS.iter().filter(ours) {
             registry
                 .load_component_string(toml)
                 .map_err(|e| format!("engine component schema: {e}"))?;
         }
-        for toml in engine_schemas::ARCHETYPES {
+        for (_, toml) in engine_schemas::ARCHETYPES.iter().filter(ours) {
             registry
                 .load_archetype_string(toml)
                 .map_err(|e| format!("engine archetype schema: {e}"))?;
+        }
+        for (_, toml) in engine_schemas::SCENE.iter().filter(ours) {
+            registry
+                .load_table_string(toml)
+                .map_err(|e| format!("engine scene-table schema: {e}"))?;
         }
         Ok(registry)
     }
@@ -505,7 +625,12 @@ mod web {
     /// pointer and starts the sound (`flint_player::web_begin`), and the
     /// veil lifts. Afterwards a line under the world says how to take the
     /// pointer back whenever Escape has freed it.
-    fn open_gate(title: &str, line: &str) {
+    ///
+    /// `auto` (`?begin=auto`, #381) lifts it at once, as a click would but
+    /// with no gesture behind it: a measuring driver's page, whose clicks
+    /// over CDP never reliably reached the button. The page's full-screen
+    /// switch rides on a real click only, so it stays out of the way.
+    fn open_gate(title: &str, line: &str, auto: bool) {
         use std::cell::Cell;
         use std::rc::Rc;
         use wasm_bindgen::closure::Closure;
@@ -542,6 +667,10 @@ mod web {
             })
         };
         let _ = button.add_event_listener_with_callback("click", on_begin.as_ref().unchecked_ref());
+        if auto {
+            let lift: &js_sys::Function = on_begin.as_ref().unchecked_ref();
+            let _ = lift.call0(&wasm_bindgen::JsValue::NULL);
+        }
         on_begin.forget();
 
         let Some(document) = web_sys::window().and_then(|w| w.document()) else {

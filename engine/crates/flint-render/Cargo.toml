@@ -5,28 +5,147 @@ edition.workspace = true
 license.workspace = true
 description = "wgpu renderer for Flint"
 
+[features]
+default = ["static-dxc"]
+# DX12's shader compiler linked into the binary (#947): wgpu's
+# `static-dxc`, which links `mach-dxcompiler-rs`, here Flint's own
+# vendor/static-dxc (the root Cargo.toml's [patch.crates-io]). On x86_64
+# Windows with MSVC only; a no-op everywhere else. Its build fetches one
+# archive per machine (vendor/static-dxc/build.rs says from where).
+static-dxc = ["wgpu/static-dxc", "dep:mach-dxcompiler-rs"]
+# A render feature for the hosts' tests (`feature_swatch`, #1736): a flat
+# magenta square a host test registers on the package list; and a style for
+# the kernel's tests (`style_swatch`, #1915). Dev-dependencies turn it on; no
+# build of a game has it.
+test-support = []
+
 [dependencies]
 flint-core = { workspace = true }
+flint-geometry = { workspace = true }
 flint-ecs = { workspace = true }
+flint-schema = { workspace = true }
 flint-scene = { workspace = true }
 flint-import = { workspace = true }
-flint-terrain = { workspace = true }
-flint-particles = { workspace = true }
+flint-pixels = { workspace = true }
+# No flint-terrain and no flint-particles (#1615, ADR 0138 decision 5): the
+# renderer draws the plain data they hand it (`particles::ParticleDraw`,
+# flint-geometry's `TerrainChunk` and `GrassConfig`), and the terrain package
+# builds a scene's terrain into it (its scene binder, #1623). A kernel crate
+# depends on no package crate; `scripts/headless-check.sh` holds it.
 toml = { workspace = true }
-wgpu = { workspace = true }
+serde = { workspace = true }
+# A frame's description (#1084): the drawn post config's values by key
+serde_json = { workspace = true }
+# TTF glyph sets (#1359): skrifa reads the outlines, vello_cpu fills them, the
+# versions egui's epaint draws text with (both opt-level 3 in dev, #1129)
+skrifa = { workspace = true }
+vello_cpu = { workspace = true }
+# `counters`: the device's live buffer and texture memory for F2 and
+# `--perf` (#1091, `gpu_counts::device_memory`); a few relaxed atomics in
+# wgpu-hal, and nothing on the web, where wgpu-core isn't built.
+wgpu = { workspace = true, features = ["counters"] }
 winit = { workspace = true }
 pollster = { workspace = true }
 bytemuck = { workspace = true }
 image = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-profiling = { workspace = true }
+web-time = { workspace = true }
 
 [dev-dependencies]
 flint-asset = { workspace = true }
-naga = { version = "23", features = ["wgsl-in"] }
+# The GPU tests that draw a scene's terrain build it as the terrain package's
+# binder does (`flint_terrain::scene::bind_terrain`). A test links what it tests:
+# the dependency rule holds normal and build edges only (ADR 0138).
+flint-terrain = { workspace = true, features = ["render"] }
+# The particle GPU tests (`tests/particle_blends.rs`, the MSAA switch in
+# `tests/quality.rs`) draw through the particles package's render feature
+# (#1738), as every host does
+flint-particles = { workspace = true, features = ["render"] }
+# The grass GPU tests (`tests/runtime_mesh.rs`, the frame-input tests) draw
+# through the grass package's render feature (#1742), as every host does
+flint-grass = { workspace = true, features = ["render"] }
+# The skinned GPU tests (living props' echoes in `tests/quality.rs`, skinned
+# shadows and masks) draw through the rig package's render feature (#1744)
+flint-rig = { workspace = true, features = ["render"] }
+# The sprite tests (a styled billboard in `tests/stylize.rs`, a sprite's
+# read mistakes in `tests/frame_inputs.rs`) draw through the sprite
+# package's render feature (#1665), as every host does
+flint-sprite = { workspace = true }
+# The GPU tests that draw invert as their whole-frame display style
+# (`tests/stylize.rs`, `tests/dev_shader.rs`, `tests/pipeline_cache.rs`) take
+# it from its package (#1915), as every host does; the frame's own unit tests
+# draw the `style_swatch` test style
+flint-invert = { workspace = true }
+# The frame's test that ASCII, pencil and contour share one edge pass
+# (`tests/stylize.rs`) takes contour from its package (#1916)
+flint-contour = { workspace = true }
+# The chain and blend tests' HDR stage (`tests/stylize.rs`), Kuwahara's
+# package's since #1957
+flint-kuwahara = { workspace = true }
+# The preload test's styles (`tests/pipeline_cache.rs`), the reality
+# package's since #1971
+flint-reality = { workspace = true }
+# The scissor and variant-table GPU tests' per-entity watercolor
+# (`tests/stylize.rs`), the watercolor package's since #1973
+flint-watercolor = { workspace = true }
+# The frame's GPU tests that draw pencil beside ASCII and contour
+# (`tests/stylize.rs`), the pencil package's since #1980
+flint-pencil = { workspace = true }
+# ... and ASCII (#1982), which most of them draw
+flint-ascii = { workspace = true }
+# The timer-scope budget (`tests/scope_budget.rs`, #1784) draws every
+# built-in style and every package's render feature in one frame: the last
+# two style packages and the ocean's feature, beside those above
+flint-palette-style = { workspace = true }
+flint-display-bloom = { workspace = true }
+flint-ocean = { workspace = true, features = ["render"] }
+naga = { version = "30.0.2", features = ["wgsl-in", "wgsl-out"] }
+epaint_default_fonts = "0.36"
+serde_json = { workspace = true }
 
 # Native builds decode every format image does by default (with rayon); the
 # web player keeps the workspace's PNG, JPEG and HDR (#123).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 image = { workspace = true, features = ["default"] }
+# User-authored styles (#274) are parsed and validated before wgpu sees
+# them. wgpu already builds naga natively, so this adds nothing there; the
+# web relies on the browser's compiler instead. `wgsl-out` writes the
+# module back out with every user loop guarded (#411).
+naga = { version = "30.0.2", features = ["wgsl-in", "wgsl-out"] }
+# A frame capture's float and depth targets as OpenEXR half / f32 with ZIP
+# (#1085, ADR 0126): image's default `exr` feature already builds the crate;
+# it's used directly for half floats, u32 channels and the compression.
+exr = { version = "1.74", default-features = false }
+
+# DX12's shader compiler (#912, #947): in a build without static DXC,
+# `gpu_select` loads dxcompiler.dll by name before wgpu-hal does, to report
+# which file it got. Already in the tree through wgpu-hal.
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+# The DXIL cache's folder (#1355, `dxil_cache`): the OS cache directory,
+# %LOCALAPPDATA% on Windows.
+dirs = { workspace = true }
+
+# The linked DXC's version and notices (`gpu_select::static_dxc`): the
+# same crate wgpu-hal links, on the target it links it on.
+#
+# `=0.1.947` is Flint's vendor/static-dxc and nothing on crates.io (#982).
+# cargo applies [patch] only from the root of the workspace it builds, so a
+# game that builds flint-render (a game binary with the engine at engine/)
+# names the engine's patches in its own root Cargo.toml, on every platform:
+#
+#     [patch.crates-io]
+#     mach-dxcompiler-rs = { path = "engine/vendor/static-dxc" }
+#     egui-winit = { path = "engine/vendor/egui-winit" }
+#
+# Without it cargo stops with "failed to select a version for the
+# requirement `mach-dxcompiler-rs = "=0.1.947"`", pointing here. `flint
+# check` on the game names the missing lines too (`missing-cargo-patch`).
+[target.'cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))'.dependencies]
+mach-dxcompiler-rs = { version = "=0.1.947", optional = true }
+
+# Built-in shader modules and frame acquisition go through flint-render's
+# seams; the list is the workspace clippy.toml (#944), denied workspace-wide (#979).
+[lints]
+workspace = true

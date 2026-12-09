@@ -1,8 +1,10 @@
 // music.rhai — the score follows the sky, and comes and goes like weather.
 //
 // Four looping tracks (day / dusk / night / deep-water) sit in the scene at
-// volume 0. The engine has no play/stop script API for component sources, so
-// they spawn with autoplay=true and are only ever faded — never stopped.
+// volume 0. They spawn with autoplay=true and are only ever faded — never
+// stopped. (That was once the engine's limit; since Flint #2069
+// play_audio/stop_audio can start and stop a source, so running them all is
+// now this script's choice.)
 // Each frame this script reads time_hours from the tod entity, computes a
 // trapezoid weight per track (1h crossfade edges, midnight-wrap aware),
 // gates the whole mix with a slow swell/ebb timer so the music recedes to
@@ -65,7 +67,7 @@ fn toward(cur, target, step) {
 fn on_update() {
     let dt = delta_time();
     if dt <= 0.0 { return; }
-    let me = this_entity();
+    let me = self_entity();
 
     let enabled = get_field(me, "music", "enabled");
     let master = get_field(me, "music", "master_volume");

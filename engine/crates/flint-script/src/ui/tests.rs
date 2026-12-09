@@ -120,8 +120,9 @@ fn project() -> (TempProject, UiSystem, i64) {
     tp.write("ui/test.ui.toml", LAYOUT);
     tp.write("ui/test.style.toml", STYLE);
     let mut sys = UiSystem::new();
-    let h = sys.load("ui/test.ui.toml", tp.path());
-    assert!(h > 0, "load should succeed");
+    let h = sys
+        .load("ui/test.ui.toml", tp.path(), None)
+        .expect("load should succeed");
     (tp, sys, h)
 }
 
@@ -406,10 +407,11 @@ fn hit_uses_resolved_rect() {
 }
 
 #[test]
-fn load_missing_layout_returns_minus_one() {
+fn load_missing_layout_is_an_error_naming_it() {
     let tp = TempProject::new("missing");
     let mut sys = UiSystem::new();
-    assert_eq!(sys.load("ui/nope.ui.toml", tp.path()), -1);
+    let err = sys.load("ui/nope.ui.toml", tp.path(), None).unwrap_err();
+    assert!(err.contains("nope.ui.toml"), "{err}");
     assert!(sys.documents.is_empty());
 }
 
@@ -427,13 +429,15 @@ fn shared_tokens_via_string_and_tokens_file_keys() {
         tp.write(
             "ui/test.style.toml",
             &format!(
-                "{header}[styles.button]
+                "{header}[styles.root]
+[styles.header]
+[styles.button]
 color = \"$accent\"
 "
             ),
         );
         let mut sys = UiSystem::new();
-        assert!(sys.load("ui/test.ui.toml", tp.path()) > 0);
+        assert!(sys.load("ui/test.ui.toml", tp.path(), None).is_ok());
         assert_eq!(
             sys.documents[0].styles["button"].resolve().color,
             [1.0, 0.55, 0.15, 1.0],
@@ -448,14 +452,40 @@ fn style_without_tokens_still_loads() {
     tp.write("ui/test.ui.toml", LAYOUT);
     tp.write(
         "ui/test.style.toml",
-        "[styles.button]\nx = 1\ncolor = [1, 0, 0, 1]\n",
+        // Every class the layout names (a missing one is an error, #731)
+        "[styles.root]\n[styles.header]\n[styles.button]\nx = 1\ncolor = [1, 0, 0, 1]\n",
     );
     let mut sys = UiSystem::new();
-    assert!(sys.load("ui/test.ui.toml", tp.path()) > 0);
+    assert!(sys.load("ui/test.ui.toml", tp.path(), None).is_ok());
     assert!(sys.token("accent").is_none());
     let (_, st) = {
         sys.get_rect("button", 100.0, 100.0).unwrap();
         sys.documents[0].cached_rects["button"].clone()
     };
     assert_eq!(st.color, [1.0, 0.0, 0.0, 1.0]);
+}
+
+// ── Glow (#626) ─────────────────────────────────────────────────────────
+
+#[test]
+fn glow_properties_reach_the_text_draw() {
+    let (_tp, mut sys, _) = project();
+    let text_glow = |sys: &mut UiSystem| {
+        sys.generate_draw_commands(1280.0, 720.0)
+            .into_iter()
+            .find_map(|c| match c.cmd {
+                crate::context::DrawCommand::Text { glow, .. } => Some(glow),
+                _ => None,
+            })
+            .expect("the header draws text")
+    };
+    assert_eq!(text_glow(&mut sys), None, "no glow_radius, no glow");
+    assert!(is_known_property("glow_color") && is_known_property("glow_radius"));
+    sys.set_style(
+        "header",
+        "glow_color",
+        StyleValue::Color([0.2, 0.9, 1.0, 0.8]),
+    );
+    sys.set_style("header", "glow_radius", StyleValue::Float(14.0));
+    assert_eq!(text_glow(&mut sys), Some(([0.2, 0.9, 1.0, 0.8], 14.0)));
 }

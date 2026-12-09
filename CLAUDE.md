@@ -27,14 +27,40 @@ reference/    Visual reference images (water/, raft/)
 ## Build & run
 
 ```
-build.bat                 # cargo build --release in engine/ (flint, flint-player)
+build.bat                 # flint build --release in engine/ (flint, flint-player)
 play.bat [scene]          # run scenes/float.scene.toml (default)
 play_sfx_only.bat [scene] # same, music bus muted (--music-volume 0)
 render.bat                # headless PNG snapshots into snapshots/
+package.bat [version]     # build + stage dist\Float\ + the itch.io zip
 python tools/generate_raft.py   # regenerate models/raft.glb
 ```
 
+`tools/package.py` stages a standalone Windows build (player exe renamed
+`Float.exe`, `Float.bat` launcher, player-facing `README.txt`, `.itch.toml`).
+Everything sits under `data/` **mirroring the repo's layout** — asset paths
+resolve relative to the SCENE (`scene_dir` then its parent), so the shape is
+load-bearing and must not be flattened. The engine's stdout is redirected to
+`%TEMP%\float_log.txt` because the player prints a WASD/Jump/Sprint banner
+that is wrong for Float. Before zipping, the script re-parses the PACKAGED
+scene + scripts and fails on any asset they name but that didn't ship
+(extension-less refs are treated as prefix families — `"audio/lap_" + n`);
+this matters because a missing one-shot is a hole in the soundscape: the
+engine names it in the run's closing `[sound]` lines, but nobody reads
+the packaged build's `%TEMP%\float_log.txt`.
+
 Schemas are layered: `--schemas engine\schemas --schemas schemas` (game wins).
+`flint.toml` (Flint #1338) marks the project root and carries that list, the
+main scene and the input layer, so flint commands need no `--schemas`. Its
+`[packages]` lists the six standard packages Float uses (animation, audio,
+ocean, particles, reality, rig; `flint package used` finds them) and sets the
+other sixteen standard ones `= false`, so `flint build` makes a player and CLI
+with the kernel, those six and `debug-hud` (F3) only. A new kind of thing in a
+scene or script (a collider, a sprite component, another post style) may
+belong to a package left out: `flint check .` names it (`unlisted-package`),
+and the fix is deleting its `= false` line and rerunning `build.bat`.
+`build.bat` bootstraps a `flint` that knows `build` on the first run (cargo,
+inside `engine\`, no packages, options `sound,gamepad,dialogs`), then calls
+it. `flint package list --built` says what the binary in hand carries.
 
 ## Engine subtree workflow
 
@@ -45,7 +71,8 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
 
 ## Float-specific engine features (live in the subtree, upstreamable)
 
-- `flint-core/src/ocean.rs` — Gerstner spectrum + CPU sampler. SINGLE SOURCE
+- `flint-geometry/src/ocean.rs` (moved out of flint-core upstream, #754) —
+  Gerstner spectrum + CPU sampler. SINGLE SOURCE
   OF TRUTH for wave math: the GPU only sums the wave array uploaded from here.
   Any change to wave math must keep CPU/GPU parity (unit test + in-world buoy
   probe pinned to `ocean_height()`).
@@ -58,8 +85,24 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   keyframe interpolation writing set_field) — do not bake TOD into the engine.
 - Rhai APIs: `ocean_height(x,z)`, `ocean_normal(x,z)`, `ocean_velocity_y(x,z)`
   (analytic ∂h/∂t — the impact-intensity signal), `set_cursor_captured`,
-  `play_sound(name[,vol])`, `play_sound_at(name,x,y,z,vol[,pitch])`,
-  `set_audio_lowpass(hz)`.
+  `play_sound(name[,vol|opts])`, `play_sound_at(name,x,y,z,vol[,pitch])` or
+  `play_sound_at(name,x,y,z,#{volume, pitch, bus, min_distance,
+  max_distance, rolloff, max_same, doppler, send, group})`,
+  `set_audio_lowpass(hz[,fade])`.
+  Audio since the 2026-12-08 pull (Flint #2067–#2102; Float uses none of it
+  yet): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
+  `audio_source` (#2069; `audio_source.rolloff` too); `play_sound_on(entity,
+  name[,opts])` hangs a sound on an entity and `set_sound_position(handle,
+  x,y,z)` moves one (#2075, with Doppler); `set_bus_volume(bus, v[,fade])`,
+  `set_bus_lowpass(bus, hz[,fade])` — the mixer runs the fade (#2074;
+  `"master"` names the main track, #2071); `set_bus_reverb` /
+  `set_bus_echo` and a `send` option (#2077); `playing_sounds([filter])`,
+  `stop_sounds([filter])`, `stop_sound_group(group[,fade])` (#2080);
+  readers `audio_level([entity])`, `bus_level(bus)`, `sound_level(handle)`,
+  `bus_volume`, `bus_lowpass`, `bus_duck_db`, `sounds_playing([bus])`
+  (#2068, #2101); `audio_buses()` and a scene's own `[audio.buses.<name>]`
+  (#2078); `set_listener_to_camera(on)` / `listener_position()` (#2098).
+  `flint script api` lists them all.
 
 ## Gotchas
 
@@ -75,18 +118,36 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
 - Audio routes through two Kira mixer buses — `music` and `sfx` — both
   children of the main track (the master lowpass applies to both).
   `audio_source.bus = "music"` opts a source in (default `sfx`; the four
-  `music_*` beds are tagged in the scene); one-shots are always sfx. Bus
+  `music_*` beds are tagged in the scene); Float's one-shots all play on
+  sfx (the options map takes `bus`, but no script passes it). Bus
   gain multiplies UNDER per-sound volumes, so script fades keep working.
-  Initial gains: `flint-player --music-volume X --sfx-volume Y` (also on
-  `flint play`).
-- Looping `audio_source` COMPONENT sources (`music_*`, `wash_*`, beds) must
-  keep `autoplay = true`: components have no play/stop — scripts only fade
-  their volumes. One-shots are different: `play_sound` /
-  `play_sound_at` play cached files fire-and-forget (spatial one-shot
-  tracks are hardcoded to 25 m max distance — distant events like the
-  whale breach must use non-spatial `play_sound` with scaled volume).
-- Every `*.ogg` in `audio/` is auto-preloaded at scene load; a one-shot
-  referencing a file NOT in `audio/` fails silently (a log warn, no sound).
+  `flint-player --music-volume X --sfx-volume Y` (also on `flint play`)
+  scale their bus for the WHOLE run, under every volume a script sets
+  (Flint #2071 — before, only where the bus started); `--mute` silences the
+  main track while sounds still play.
+- Float's looping `audio_source` COMPONENT sources (`music_*`, `wash_*`,
+  beds) are `autoplay = true` at volume 0 and scripts only fade them. That
+  is Float's choice, no longer the engine's limit: since Flint #2069
+  `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop a
+  source (`autoplay = false` waits for `play_audio`). A placed (spatial)
+  loop held at volume 0 is paused by the mixer and resumes in place
+  (`sync.rs` `cull_inaudible`). One-shots: `play_sound` /
+  `play_sound_at` play cached files fire-and-forget. 25 m is only
+  `play_sound_at`'s DEFAULT reach: its options map takes `min_distance`,
+  `max_distance`, `rolloff` (since Flint #54; a one-shot placed past
+  `max_distance` is never started). Distant wildlife is placed with a FLAT
+  reach (#15): `min_distance` 2000 m, so the engine's falloff stays at 1 and
+  the script's own distance line sets the level, times `PLACED_GAIN` 1.302
+  — the inverse of the ears' head-on share (0.768, flint-audio
+  `pan.rs` `Ears::gains`), so a sound faced is as loud as the centred
+  `play_sound` it replaced (side 0.93×, behind 0.63×). Thunder stays
+  centred: a strike has a distance, no bearing. At most 4 placed one-shots
+  of one sound play at once (`max_same` raises it, Flint #2073).
+- Every `*.ogg` in `audio/` is auto-preloaded at scene load. A one-shot
+  referencing a file NOT in `audio/` plays nothing, but the run says so:
+  since Flint #2076 a run that asked for any sound ends with `[sound]`
+  lines naming each sound and bus asked for that doesn't exist (also the
+  F3 Audio panel and `--perf-report`'s `sound`).
 - `blend_to` writes the animator's `blend_target` field; the engine
   clears it when the crossfade completes (`skeletal_sync.rs` `write_back`,
   called from `AnimationSystem::update`). Before that fix the field was
@@ -185,13 +246,15 @@ plays a `runoff_*` breach and ARMS the edge; armed re-contact inside
 `land_window` plays a `settle_*` at the lowered `land_v_min` — needed
 because the smoothed heave lands on the back face nearly at the water's
 own speed and almost never clears `v_min`. Tuning in the
-`raft_audio` component (set `debug_log = true` to print triggers).
+`raft_audio` component (set `debug_log = true` to print triggers, or
+watch the F3 Audio panel and `--debug-mode audio` — see Debug controls).
 (2) `water_ambience.rhai` — four spatial wash loops pinned to the raft
 edges (volume follows local water activity), a foam-fizz loop following
 steepness (+ `foam_glow` bloom nights), ocean/wind bed volumes scaled by
 sea energy from the ocean component, and a proximity lowpass as swells
 near the eye. (3) Wildlife: `whale.rhai` plays `breach_splash` delayed
-by distance/340 m/s; `birds.rhai` sparse chirps. All assets procedural
+by distance/340 m/s, placed at the splash; `birds.rhai` sparse chirps,
+each placed at one bird of the V (a different one each time). All assets procedural
 (`tools/generate_audio.py`) — ElevenLabs replacements spec'd in
 `specs/elevenlabs_audio_prompts.md`.
 Weather system ✅: `weather.rhai` + `weather` component
@@ -220,40 +283,49 @@ root). Rain impact rings are IN THE OCEAN SHADER (`ocean.rain_ripple`
 cell neighborhood (rings clipped to one cell tile into visible squares),
 faded out by ~30 m.
 Lightning: strikes scheduled in-storm, flicker flash = published
-`flash` (TOD whites out sun/clouds) + transient `set_exposure`; thunder
+`flash` (TOD whites out sun/clouds) + an exposure spike, `set_post("exposure",
+..)`, put back to 1.0 once when the flash ends (post keys HOLD until set
+again — before 2026-11-21 the last flicker frame's punch stuck, leaving the
+storm frame at 90 mean luma against 54 after its first strike); thunder
 delayed dist/340, distance-graded crack/mid/far, always non-spatial.
 Beds `rain_loop`/`storm_howl` faded by weather; music ducks 80% in
-storms; whale/birds skip when `state > 2.5`. F3 Weather panel
-(engine `weather_panel.rs`) forces states, snaps, fires strikes, tunes
-taus. Fixture: `scenes/snap_storm.scene.toml`. Set `enabled = false`
+storms; whale/birds skip when `state > 2.5`. F3 Weather panel (schema
+lines in `schemas/components/weather.toml` since Flint #744) forces
+states, snaps, fires strikes, tunes taus. Fixture: `scenes/snap_storm.scene.toml`. Set `enabled = false`
 on the weather component to hand-tune the ocean.
 
-Reality tears ✅: rare render-mode world events — the world's skin splits
-and another view bleeds through. Modes: 1 Matrix code (composite branch:
-procedural dot-matrix glyphs per 8x12 px cell, brightness AND density from
-scene luminance so foam reads as bright code, per-column rain heads),
-2 blood ocean (ocean-shader palette remap through locals at the top of
-fs_main — deep/shallow/SSS/foam AND the sky-reflection snapshot — scaled by
-the TOD palette's own luminance so night blood stays dark; viscosity =
-bands→2 + wobble; world-fbm pools spread with mix), 3 drunk (pre-sample UV
-sway warps the whole composite chain + ghost double-tap; script adds FOV
-breathing, radial blur, chromatic aberration, and an audio muffle via the
-published `lowpass_scale` factor water_ambience applies), 4 Tron (depth
-Sobel + luminance edges in cyan over a dimmed scene + world-space grid from
-depth reconstruction that rides the swells). Shared rails: `render_mode`/
-`mode_mix`/`mode_time`/`mode_params` in PostProcessConfig+Uniforms (208 B,
-size-tested) branch AFTER ACES/before vignette; fbm bleed-mask (threshold
-swept across the fbm span so patch coverage tracks mix, pinned full at 1);
-ocean uniforms mirror mode/mix from postprocess_config (832 B test).
-`set_render_mode(mode, mix)` + `set_render_mode_params` are TRANSIENT
-(unlike every other pp override, which is sticky): the player zeroes the
-mode the frame calls stop — dead script = healed world. `reality.rhai`
+Reality tears ✅: rare world events — the world's skin splits and another
+view bleeds through. Since Flint #746 each reality is an engine display
+style (`flint render --list-styles`): 1 `matrix` (dot-matrix glyphs whose
+brightness AND density track the picture's luminance, so foam reads as
+bright code, per-column rain heads), 2 `blood` (a crimson key) plus the
+ocean's own `tint` (the sea's palette moves to the crimson tide, scaled by
+the TOD palette's luminance so night blood stays dark; two wobbling bands;
+world-fbm pools spread with the mix), 3 `drunk` (sway + ghost double-tap,
+its `blend` is how drunk; the script adds FOV breathing, radial blur,
+chromatic aberration, and an audio muffle via the published
+`lowpass_scale` factor water_ambience applies), 4 `tron` (cyan edges over a
+dimmed scene + a world grid that rides the swells). Matrix, blood and Tron
+show only inside the frame's tear: `[post_process] tear` (0..1, fbm patches
+or `tear_iris`), `tear_scale` (= the reality `mask_scale`), which
+`reality.rhai`'s on_init follows with `blend_source = "tear"` on the three.
+Styles and the tear HOLD until set again (the old render modes were
+TRANSIENT — a dead script no longer heals the world): the script switches
+the styles once each time the shown reality changes (`shown` write guard;
+`set_post_style` fires `post_style_changed` every call), sets the tear and
+drunk's blend every shown frame, and switches all off on heal and while a
+dunk hides the tear. The blood sea's `tint` is written by
+`seat_camera.rhai`, the tint's ONE owner (see Underwater moments): it reads
+reality's published `active_mode`/`mix`. `reality.rhai`
 (reality_controller entity) schedules tears whale-style on real seconds
 with per-mode hour affinities (Matrix 23h±3, blood dusk 19h±1.5, Tron
 22h±3, drunk hour-blind), storm-shy, helpers kept PURE (scope gotcha).
 F3 Reality panel: trigger/end buttons, pin-mix slider, weights/intervals.
-Headless: `flint render ... --render-mode N --mode-mix X`. Sticky FX the
-drunk mode borrows (fov/blur/CA) are zeroed on heal.
+Headless: `flint render <scene> --script-time 3` on a scene copy with
+`trigger_mode = N` and `mix_override = 0.6` in the reality block (the
+panel's one-shots), or by flags alone, e.g. `--style
+matrix:blend_source=tear,rate=6 --set post.tear=0.6`. Sticky FX the drunk
+mode borrows (fov/blur/CA) are zeroed on heal.
 
 The Visitor ✅: around noon of in-game day 1 (the first counted day
 after the title's looping day 0) a weathered twin raft
@@ -272,9 +344,11 @@ scheduling (window entry schedules, scrub-out cancels pending,
 storm-shy `state > 2.5`); an ACTIVE visit always completes on real
 seconds. raft2 is scene-declared parked at (-80,-50,-80) — there's no
 3D-model hide and `spawn_entity` attaches no mesh. Faint spatial
-laps/creaks reuse `lap_*`/`creak_*` inside the 25 m one-shot cap.
-F3 Visitor panel (engine `visitor_panel.rs`, keyed on the
-`raft_visitor` component): phase/day status line + "Visit now" button
+laps/creaks reuse `lap_*`/`creak_*`, placed at the default 25 m reach
+(only asked for inside 30 m; a `max_distance` option would carry them
+further — see #16).
+F3 Visitor panel (schema lines in `schemas/components/raft_visitor.toml`,
+Flint #744): phase/day status line + "Visit now" button
 (writes the `trigger_visit` one-shot; the script publishes `phase`/
 `day` back, write-guarded). GOTCHA: schema defaults do NOT materialize
 component fields — every field a script `get_field`s must be listed in
@@ -300,8 +374,8 @@ never force them. Gates: hour affinity 3h±3, weather state < 1.2 AND
 weather enabled (weather is the applier — no weather, no event), day ≥
 min_day 2, title-day skip; mid-event weather rides through (product amp
 stays glassy, swells back on release). Birds + reality tears sit out
-`calm > 0.1`; music ducks 85%. F3 Dead Calm panel (engine
-`dead_calm_panel.rs`, visitor-pattern): status + "Calm now"/"End now"
+`calm > 0.1`; music ducks 85%. F3 Dead Calm panel (schema lines in
+`schemas/components/dead_calm.toml`): status + "Calm now"/"End now"
 one-shots (`trigger_calm`/`end_now`).
 Title card ✅: `title.rhai` (title_controller entity) draws pre-rendered
 sprites (`tools/generate_title.py` → `sprites/title_setdrift.png` +
@@ -347,41 +421,49 @@ fallback for ramp-less scenes).
 
 Underwater moments ✅: when a swell buries the eye (the raft's smoothed
 heave can't chase a steep face) the frame goes truly underwater instead
-of no-clip — **render mode 5** on the reality-tear rails, but NOT a tear:
-no tear_mask; the composite masks per pixel by a WATERLINE tested against
-the plane `camera_y + mode_params.x` (near-plane world reconstruction),
-with a wobbled hard white foam lip on the line, 3-step banded murk
-absorption (cel, not exponential), two-step light shafts, Snell-window
-brightening, biolum specks when `foam_glow` is up, and a mode-5 UV sway
-(hook A) that only engages once genuinely submerged so a straddle frame's
-air half stays steady. Param contract: x = signed eye depth m
-(+ = under), y = sea energy 0..1, z = daylight (from live
-`sun.light.intensity`), w = biolum. Ocean shader: `front_facing` now
-feeds an ALWAYS-ON underside fix (flip N for ndv/fresnel, kill sky
-reflection + specular on back faces — the old opaque sky-mirror was the
-no-clip look; script-less renders benefit too) plus a mode-5 back-face
-palette remap (murk blues, luminous white foam panes, 2 bands).
+of no-clip — the engine's **`underwater` style** (it was render mode 5),
+NOT a tear: it masks per pixel by a WATERLINE tested against the plane
+`depth` m above the eye (near-plane world reconstruction), with a wobbled
+hard white foam lip on the line, 3-step banded murk absorption (cel, not
+exponential), two-step light shafts, Snell-window brightening, biolum
+specks when `glow` is up, and a UV sway that only engages once genuinely
+submerged so a straddle frame's air half stays steady. Params:
+`blend` = the dunk's mix, `depth` = signed eye depth m (+ = under),
+`churn` = sea energy 0..1, `daylight` (from live `sun.light.intensity`),
+`glow` = biolum. Ocean shader: `front_facing` feeds an ALWAYS-ON
+underside fix (flip N for ndv/fresnel, kill sky reflection + specular on
+back faces — the old opaque sky-mirror was the no-clip look; script-less
+renders benefit too), and the ceiling seen from below is the ocean's tint
+with `tint_preset = "underside"` (murk blues, luminous white foam panes,
+2 bands, back faces only). seat_camera.rhai OWNS the ocean's
+`tint_preset`/`tint` (write-guarded): the underside at the dunk's mix while
+the eye is under, else reality's blood tear (`tint_preset = "blood"` at
+its published mix), else 0 — one writer, so the two looks can't race.
 DETECTION LIVES IN seat_camera.rhai — the only place the eye position
 exists this frame (published fields are a frame stale = too late for the
 attack frame): `d = ocean_height(eye) - eye_y`, hysteresis −0.15/−0.25 m
 (the near plane sees the line before the eye is wet; chop moves the LINE,
-never the gate), ~1-frame attack / `submerge_release_s` release, calls
-`set_render_mode(5, mix)` ONLY while active (transient — dead script =
-healed), publishes `seat.submerged` 0..1. reality.rhai yields: skips its
-set_render_mode calls AND scheduling while `submerged > 0.01` (envelope
-keeps ticking; sticky drunk FX ride through). water_ambience.rhai owns
+never the gate), ~1-frame attack / `submerge_release_s` release, switches
+the `underwater` style on once as the mix rises and off once it dies (it
+HOLDS between: a dead script leaves it as it was), publishes
+`seat.submerged` 0..1. reality.rhai yields: hides its tear AND skips
+scheduling while `submerged > 0.01` (envelope keeps ticking; sticky drunk
+FX ride through). water_ambience.rhai owns
 the audio: lowpass = `min(proximity·lp_scale, 400 Hz muffle)` (min, not
 multiply — a drunk tear and a dunk must not stack sub-audible), wind/fizz
 duck 80% / washes 50% at their write sites (ocean bed stays — bodily
 rumble), `dunk_in_*`/`dunk_out_*` one-shots on 0.65↑/0.35↓ crossings with
 a shared 0.8 s refractory + drip tail (thresholds independent of the
 visual hysteresis). Debug: `seat.force_submerge_s` one-shot fakes 0.4 m
-for N seconds; headless `--render-mode 5 --mode-mix 1 --mode-params
-0.7,0.5,1,0` + `scenes/snap_underwater.scene.toml` (render runs no
-scripts — the CLI flags ARE the fixture; camera targets under the
-surface are hit-or-miss vs the t=0 wave phase, check the no-mode render
-first). New fields must be LISTED in the scene seat block (schema
-defaults don't materialize).
+for N seconds (`flint render --script-time 3` on a scene copy with it
+set draws a real dunk); headless by flags, `--style
+underwater:blend=1,depth=0.7,churn=0.5,daylight=1,glow=0` on
+`scenes/snap_underwater.scene.toml`, whose ocean block carries
+`tint_preset = "underside"` and `tint = 1.0` (no scripts run there — the
+flags and the block ARE the fixture; camera targets under the surface are
+hit-or-miss vs the t=0 wave phase, check the plain render first). New
+fields must be LISTED in the scene seat block (schema defaults don't
+materialize).
 
 Raft detail pass ✅ (#5): `tools/generate_raft.py` builds logs as
 hand-gridded meshes (taper, bow, ovality, flank knots, chamfered
@@ -429,8 +511,59 @@ Polish backlog: real M6/M8 + weather SFX from
 `specs/elevenlabs_audio_prompts.md`; the palm is still a sharp-edged box
 (reads as a card in close-up); live playtest of the scoot with the
 new passive-arm ride.
-Engine changes live on Flint branch `feature/ocean-pipeline` (merge to main
-when ready). Plan: `C:\Users\chris\.claude\plans\please-make-a-plan-fluffy-pearl.md`
+Engine: `engine/` is Flint `main` exactly, with NO local changes (last pull
+2026-12-08, Flint `dd5cc7ce0`, Float #14, which brought December's audio
+work, Flint #2067–#2102; the one before was 2026-12-03, `025f8843`, Float
+#13). `git diff <flint-rev> HEAD:engine` should print nothing; check it
+before a pull. The local fix Float used to carry (each reality style's
+uniform bind group keyed by its own pass label — underwater during a drunk
+tear drew nothing) went upstream as Flint #1538, and the reality styles
+now live in the `reality` package. To read what a pull asks of Float:
+`bash engine/scripts/changelog.sh since <date>` (it reads `flint.toml`'s
+`[packages]`, so it prints only the packages Float carries; `--all` prints
+every package's); each entry's "What to do" line is the checklist. Engine tests:
+`cargo test --release --workspace --exclude flint-android --no-fail-fast
+--features flint-player/trace` (the Android crate only compiles for
+Android; without `--no-fail-fast` cargo stops at the first red binary;
+without the `trace` feature flint-player's #1096 `scope_coverage_tests`
+don't compile in release — `profile::with_rings` exists only under
+`debug_assertions` or `trace`). The suite rebuilds `engine\target\release\flint.exe` with EVERY
+package (`flint package list --built` → every one): run `build.bat` after it to
+get the slim pair back. Flint's CI does NOT run the workspace
+suite (only checks and targeted test binaries), so "CI green" upstream
+doesn't clear it. Expected red INSIDE this subtree at 3772abca (last run
+2026-11-21; not re-run at later pulls — 17 of
+4847; none touches code Float runs): the examples layer (`fixture_scenes_cli`
+`ascii_edges`' `furniture`, `schema_cli` × 2 — Flint's root `flint.toml`
+adds `schemas/examples`, but discovery passes through `engine/` to Float);
+subtree provenance (`provenance` "engine/" subdir, `render_frame_capture_cli`
+names Float's commit); Windows socket 10049 (`frame_grab_tests`); and stale
+upstream tests (`diagnostic` code count 55/54, `extension_tests` diagnostics
+gained line numbers, `scene_tables` × 2 the new `field` table missing from
+the book, `table_schemas` post range, `project_done_when_cli` × 2 incl. a
+placeholder `Mono.ttf` egui rejects, `check_cli` × 2, `init_cli`, `json_cli`
+`play --json`). Plan (historical):
+`C:\Users\chris\.claude\plans\please-make-a-plan-fluffy-pearl.md`
+
+## Showcase capture (tools/showcase/)
+
+`cap.py` films the real game for the chaps.dev page with flint-player's
+`--frame-step` (one exact frame of game time per frame, every frame
+written): shots in `shots.py` patch a copy of float.scene.toml (forced +
+snapped weather, `tod()` start hour/day, event one-shots like
+`dead_calm.trigger_calm`, `reality.trigger_mode`, `raft_visitor.trigger_visit`),
+swap the seat script for a temp copy that never grabs the mouse (and, for
+external views, stops writing the camera + underwater mode), and add
+`showcase_camera.rhai` (rig / fixed / sun-tracking / two-raft pair). `--preview`
+makes contact sheets; `encode.py` makes the site media; `cover.py` builds the
+time-slice cover from the `slice_*` stills (same instant, eight hours — weather,
+idle fidgets, birds and blooms OFF so the water and pose match across strips).
+Script random draws: since Flint #635 (pulled 2026-11-12) `--frame-step`
+seeds `random()`/`random_range()` with a fixed seed (`--seed N` picks
+another), so a re-run of the same shot at the same step repeats. A preview at
+a different fps takes a different number of draws per second, so weather gusts
+(which reshape the spectrum) can still put its swell/dunk timing off the final
+run's. Shoot generously and trim. Narrow an event's window to pin its timing (the whale shot does).
 
 ## Debug controls in play
 
@@ -438,13 +571,39 @@ F3 toggles the panels (grouped into ≤3 scrollable columns, size-balanced
 via `flint_debug_ui::assign_columns`; each panel is a fold-open
 CollapsingHeader — panel `name()` strings are load-bearing dispatch keys,
 don't rename casually): **Ocean Debug** (waves, colors, foam, water
-clarity/turbidity, grid), **Day / Time** (Day N · HH:MM · phase status,
-0-24h scrub slider + preset hour buttons, natural advance toggle, day
-counter display/set — a one-shot override since `time_of_day.rhai` owns
-the counter — day length with effective ramped length readout, sun path
-tilt), and **Camera** (vertical FOV slider — FOV lives in the seat_camera
-entity's `camera_tuning` component, not in `seat_camera.rhai`). Edits
+clarity/turbidity, grid; its Wave probe switch now draws the CPU/GPU parity
+cross itself, Flint #749 — `ocean.show_probe` is gone, so
+`scripts/wave_probe.rhai` + the buoy entity are dead weight kept for now),
+**Camera** (vertical FOV slider — FOV lives in the seat_camera entity's
+`camera_tuning` component, not in `seat_camera.rhai`), and since Flint #744
+one panel per Float component whose schema has `panel = ...` field lines
+(`schemas/components/{time_of_day,weather,reality,raft_visitor,dead_calm}.toml`:
+`status` rows, `tune` fields with Reset/Commit, `trigger` one-shot buttons
+the script clears; `flint schema <name>` prints a component's panel line, a
+mistake is a `bad-panel` load warning). The old hand-built Day / Time
+panel's preset-hour buttons and effective-length readout went with it. Edits
 apply live through the world's components; "Commit to File" writes them
 back into the scene TOML (day/`last_hours` are never committed — day 0 is
 the title day). Escape releases the mouse (for panel use); click
 recaptures.
+
+**Audio** (Flint #2076, any scene with an `audio_source` or a script) is
+the mixing desk: the buses as a tree (the game's volume, the player's,
+the duck as it dips, low-pass, level); every sound playing with who asked
+for it, its volume, pitch, distance and what that distance leaves of it;
+the one-shots refused past their `max_same` or stolen; and every name asked
+for that is no sound or bus. `--debug-mode audio` (on `flint-player`,
+`flint play`, `flint render`, or the panel's switch) draws each placed
+source's `min_distance` sphere (solid) and `max_distance` sphere (dashed)
+in its bus's colour with a line from the camera, and in play marks where
+each script one-shot played, was refused or stolen — the `wash_*` spheres
+ring the deck edges, and the slaps `raft_audio.rhai` places are marked
+where they land. Between them they do most of what `raft_audio.debug_log`
+was for (the log still says WHY a slap fired: tier, intensity, edge). A run
+that asked for any sound ends with `[sound]` lines on the `report` log
+target (a `RUST_LOG` that leaves `report` out hides them; at 2026-12-08 a
+45 s run read `91 sounds started, 14 at once at most; ... 0 stolen` and
+`by bus: music 4, sfx 87`, no unknown names); `--perf-report` carries the
+same figures as `sound`. Scripts can read the mix too: a probe logging
+`bus_level("music").rms` read 0.0 for a whole `--music-volume 0` run while
+`bus_volume("music")` stayed 1.0 — the flag's scale sits under the game's.

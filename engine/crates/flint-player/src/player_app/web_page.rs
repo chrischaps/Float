@@ -13,8 +13,10 @@
 //! again.
 //!
 //! The page's Begin button (`flint_web.rs`) calls [`begin`] from its click:
-//! it locks the pointer then and there, inside the gesture, and leaves word
-//! for the player to start its sound on the next frame.
+//! it locks the pointer and opens the `AudioContext` then and there, inside
+//! the gesture, and leaves word for the player to start its sound on that
+//! context on the next frame. Chrome on a desktop would take a context
+//! opened a frame late; iOS WebKit keeps it suspended (Float#2).
 //!
 //! A phone has no pointer to lock (#132): on a page whose main pointer is a
 //! finger, or while the last input came from one, no lock is asked for. The
@@ -60,7 +62,9 @@ pub(super) fn safe_area_insets() -> [f32; 4] {
 
 /// Read the probe's padding into [`safe_area_insets`].
 fn measure_safe_area() {
-    let Some(window) = web_sys::window() else { return };
+    let Some(window) = web_sys::window() else {
+        return;
+    };
     let style = document()
         .and_then(|d| d.get_element_by_id(SAFE_AREA_PROBE_ID))
         .and_then(|probe| window.get_computed_style(&probe).ok().flatten());
@@ -85,17 +89,60 @@ pub(super) struct PointerLock {
 }
 
 /// The page's Begin gesture: lock the pointer on the player's canvas now,
-/// while the click's activation is live, and have the player start its
-/// sound next frame (`PlayerApp::start_audio`). Call it from the click.
+/// while the click's activation is live, open the `AudioContext` now too
+/// (iOS starts one only inside the gesture, Float#2), and have the player
+/// start its sound on it next frame (`PlayerApp::start_audio`). Call it
+/// from the click.
 pub fn begin() {
     if !touch_first() {
         request_lock();
+    }
+    // The AudioContext opens inside the gesture: the audio package's
+    if let Some(point) = crate::packages::registry().point::<flint_package::sound::SoundPoint>() {
+        (point.unlock)();
     }
     BEGIN_REQUESTED.with(|b| b.set(true));
 }
 
 fn document() -> Option<web_sys::Document> {
     web_sys::window()?.document()
+}
+
+/// Offer `text` to the viewer as a file named `name` (#1097: the trace
+/// `?perf=1`'s Save trace button asks for): a blob behind a link clicked
+/// once, the object URL let go after.
+pub(super) fn download_text(name: &str, text: &str) -> Result<(), String> {
+    let document = document().ok_or("no document")?;
+    let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(text));
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("application/json");
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options)
+        .map_err(|e| format!("a blob of the trace: {e:?}"))?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)
+        .map_err(|e| format!("an object URL: {e:?}"))?;
+    let link: web_sys::HtmlAnchorElement = document
+        .create_element("a")
+        .map_err(|e| format!("a link: {e:?}"))?
+        .dyn_into()
+        .map_err(|_| "a link that isn't one")?;
+    link.set_href(&url);
+    link.set_download(name);
+    link.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    Ok(())
+}
+
+/// Whether the page's Save trace button was pressed since the last ask
+/// (`#perf`'s `data-trace-wanted`, which this clears).
+pub(super) fn trace_wanted() -> bool {
+    let Some(panel) = document().and_then(|d| d.get_element_by_id("perf")) else {
+        return false;
+    };
+    let wanted = panel.has_attribute("data-trace-wanted");
+    if wanted {
+        let _ = panel.remove_attribute("data-trace-wanted");
+    }
+    wanted
 }
 
 fn now_ms() -> f64 {
@@ -180,6 +227,36 @@ pub(super) fn exit_lock() {
     }
 }
 
+/// A script's `quit_game()` on the web (#659): a page has no window to
+/// close, so it lets go of full screen and goes back to its doorway, when
+/// there is one. The page's `window.flintQuit` does both (`index.html`);
+/// without it (a page of a game's own) full screen is left here. The
+/// pointer lock is let go of before either, by the caller.
+pub(super) fn quit() {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    if let Ok(quit) = js_sys::Reflect::get(&window, &"flintQuit".into())
+        .and_then(|f| f.dyn_into::<js_sys::Function>())
+    {
+        if let Err(e) = quit.call0(&window) {
+            tracing::warn!("flintQuit: {e:?}");
+        }
+        return;
+    }
+    let Some(document) = document() else { return };
+    // Looked up as `exitPointerLock` is: not every browser has it.
+    let held = js_sys::Reflect::get(&document, &"fullscreenElement".into())
+        .is_ok_and(|e| !e.is_null() && !e.is_undefined());
+    if let (true, Ok(exit)) = (
+        held,
+        js_sys::Reflect::get(&document, &"exitFullscreen".into())
+            .and_then(|f| f.dyn_into::<js_sys::Function>()),
+    ) {
+        let _ = exit.call0(&document);
+    }
+}
+
 impl PlayerApp {
     /// At a resize: how the canvas's pixels compare with the CSS pixels
     /// times `devicePixelRatio` that winit puts touches in.
@@ -227,7 +304,7 @@ impl PlayerApp {
             self.pointer_lock.requested_at = None;
             return;
         }
-        if !self.cursor_captured {
+        if !self.focus.cursor_captured {
             return;
         }
         if was_held {

@@ -1,18 +1,19 @@
-//! Asset management commands
+//! Asset management commands: the kernel's part of `flint asset`. The ai
+//! package's subcommands (`generate`, `regenerate`, `validate`,
+//! `manifest`, `costs`, `job`) are its own extension under this command
+//! (`flint_asset_gen::cli`, #1553), listed after these.
 
+use crate::output::{self, say};
 use anyhow::Result;
 use clap::Subcommand;
 use flint_asset::{
-    AssetCatalog, AssetMeta, AssetResolver, AssetType, ContentStore, ResolutionStrategy,
+    AssetCatalog, AssetMeta, AssetResolver, AssetType, ContentStore, Project, ProjectStore,
+    ResolutionStrategy,
 };
-use flint_asset_gen::provider::{
-    AssetKind, AudioParams, GenerateRequest, ModelParams, TextureParams,
-};
-use flint_asset_gen::{
-    register_generated_asset, write_asset_sidecar, FlintConfig, JobStore, StyleGuide,
-};
-use flint_core::components as comp;
 use flint_import::import_gltf;
+use flint_package::cli::asset::{Batch, BatchResolve, MissingAsset};
+use flint_package::cli::Points;
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -69,113 +70,42 @@ pub enum AssetCommands {
         /// Output directory for generated assets or task files
         #[arg(long)]
         output_dir: Option<String>,
+
+        /// Refuse any paid call that could take this run's spend past USD;
+        /// checked before each call is sent
+        #[arg(long, value_name = "USD", value_parser = super::common_args::parse_usd)]
+        max_cost: Option<f64>,
+
+        /// Schema directory, repeatable; the list of every `asset` field
+        /// read comes from these. Without it: the project's flint.toml
+        /// `schemas`, else schemas/ in the working directory, beside the
+        /// scene and one level up
+        #[arg(long)]
+        schemas: Vec<String>,
     },
 
-    /// Generate an asset using AI
-    Generate {
-        /// Asset type to generate: texture, model, audio
-        asset_type: String,
+    /// Show which file the engine would load for an asset name, and
+    /// everywhere it looked first
+    #[command(after_help = super::asset_where::kinds_help())]
+    Where {
+        /// The kind of asset (see the list below)
+        #[arg(value_parser = super::asset_where::parse_kind)]
+        kind: flint_core::project::AssetKind,
 
-        /// Description / prompt for generation
-        #[arg(long, short)]
-        description: String,
-
-        /// Asset name
-        #[arg(long)]
-        name: Option<String>,
-
-        /// Provider to use (flux, meshy, elevenlabs, mock)
-        #[arg(long)]
-        provider: Option<String>,
-
-        /// Style guide name
-        #[arg(long)]
-        style: Option<String>,
-
-        /// Image width (textures only)
-        #[arg(long, default_value = "1024")]
-        width: u32,
-
-        /// Image height (textures only)
-        #[arg(long, default_value = "1024")]
-        height: u32,
-
-        /// Random seed for reproducibility
-        #[arg(long)]
-        seed: Option<u64>,
-
-        /// Comma-separated tags
-        #[arg(long)]
-        tags: Option<String>,
-
-        /// Output directory (defaults to .flint/generated)
-        #[arg(long)]
-        output: Option<String>,
-
-        /// Audio duration in seconds
-        #[arg(long)]
-        duration: Option<f64>,
-    },
-
-    /// Validate a generated asset against style constraints
-    Validate {
-        /// Path to the asset file (e.g., model.glb or model.gltf)
-        path: String,
-
-        /// Style guide name for constraint checking
-        #[arg(long)]
-        style: Option<String>,
-    },
-
-    /// Generate a build manifest of all generated assets
-    Manifest {
-        /// Output path for the manifest file
-        #[arg(long, default_value = "build/manifest.toml")]
-        output: String,
-
-        /// Assets directory to scan
-        #[arg(long, default_value = "assets")]
-        assets_dir: String,
-    },
-
-    /// Regenerate an existing asset with new parameters
-    Regenerate {
-        /// Asset name to regenerate
+        /// The name a scene would use (`fire`)
         name: String,
 
-        /// Random seed for reproducibility
+        /// The scene that names it; without one, a scene in the working
+        /// directory is assumed (the global --json answers as one document)
         #[arg(long)]
-        seed: Option<u64>,
-
-        /// Provider override
-        #[arg(long)]
-        provider: Option<String>,
-
-        /// Style guide name
-        #[arg(long)]
-        style: Option<String>,
-
-        /// Output directory
-        #[arg(long)]
-        output: Option<String>,
+        scene: Option<String>,
     },
-
-    /// Manage generation jobs
-    #[command(subcommand)]
-    Job(JobCommands),
 }
 
-#[derive(Subcommand)]
-pub enum JobCommands {
-    /// Show status of a generation job
-    Status {
-        /// Job ID
-        id: String,
-    },
-
-    /// List all generation jobs
-    List,
-}
+/// `resolve`'s strategies that hand a missing asset to a provider or a
+/// person: a package's batch (the ai package's, through its
+/// [`BatchResolve`] point, #1572).
+const BATCH_STRATEGIES: &[&str] = &["ai_generate", "human_task", "ai_then_human"];
 
 pub fn run(cmd: AssetCommands) -> Result<()> {
     match cmd {
@@ -191,352 +121,20 @@ pub fn run(cmd: AssetCommands) -> Result<()> {
             strategy,
             style,
             output_dir,
-        } => run_resolve(&scene, &strategy, style.as_deref(), output_dir.as_deref()),
-        AssetCommands::Generate {
-            asset_type,
-            description,
-            name,
-            provider,
-            style,
-            width,
-            height,
-            seed,
-            tags,
-            output,
-            duration,
-        } => run_generate(
-            &asset_type,
-            &description,
-            name,
-            provider,
-            style,
-            width,
-            height,
-            seed,
-            tags,
-            output,
-            duration,
+            max_cost,
+            schemas,
+        } => run_resolve(
+            &scene,
+            &strategy,
+            style.as_deref(),
+            output_dir.as_deref(),
+            max_cost,
+            &schemas,
         ),
-        AssetCommands::Validate { path, style } => run_validate(&path, style.as_deref()),
-        AssetCommands::Manifest { output, assets_dir } => run_manifest(&output, &assets_dir),
-        AssetCommands::Regenerate {
-            name,
-            seed,
-            provider,
-            style,
-            output,
-        } => run_regenerate(&name, seed, provider, style, output),
-        AssetCommands::Job(job_cmd) => run_job(job_cmd),
-    }
-}
-
-fn run_generate(
-    asset_type: &str,
-    description: &str,
-    name: Option<String>,
-    provider: Option<String>,
-    style_name: Option<String>,
-    width: u32,
-    height: u32,
-    seed: Option<u64>,
-    tags: Option<String>,
-    output_dir: Option<String>,
-    duration: Option<f64>,
-) -> Result<()> {
-    let kind = match asset_type {
-        "texture" => AssetKind::Texture,
-        "model" => AssetKind::Model,
-        "audio" => AssetKind::Audio,
-        _ => anyhow::bail!(
-            "Unknown asset type '{}'. Use: texture, model, audio",
-            asset_type
-        ),
-    };
-
-    // Derive name from description if not provided
-    let asset_name = name.unwrap_or_else(|| {
-        description
-            .split_whitespace()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join("_")
-            .to_lowercase()
-            .replace(|c: char| !c.is_alphanumeric() && c != '_', "")
-    });
-
-    // Load config
-    let config = FlintConfig::load().unwrap_or_else(|_| FlintConfig {
-        providers: HashMap::new(),
-        generation: Default::default(),
-    });
-
-    // Determine provider
-    let provider_name = provider
-        .as_deref()
-        .unwrap_or_else(|| config.default_provider(kind));
-
-    // Load style guide
-    let style = match style_name.as_deref().or_else(|| config.default_style()) {
-        Some(s) => match StyleGuide::find(s) {
-            Ok(guide) => Some(guide),
-            Err(e) => {
-                tracing::warn!("Could not load style '{}': {}", s, e);
-                None
-            }
-        },
-        None => None,
-    };
-
-    // Build request
-    let tag_list: Vec<String> = tags
-        .map(|t| t.split(',').map(|s| s.trim().to_string()).collect())
-        .unwrap_or_default();
-
-    let request = GenerateRequest {
-        name: asset_name.clone(),
-        description: description.to_string(),
-        kind,
-        texture_params: if kind == AssetKind::Texture {
-            Some(TextureParams {
-                width,
-                height,
-                seed,
-                seamless: false,
-            })
-        } else {
-            None
-        },
-        model_params: if kind == AssetKind::Model {
-            Some(ModelParams {
-                seed,
-                ..Default::default()
-            })
-        } else {
-            None
-        },
-        audio_params: if kind == AssetKind::Audio {
-            Some(AudioParams {
-                duration: duration.unwrap_or(3.0),
-                seed,
-            })
-        } else {
-            None
-        },
-        tags: tag_list,
-    };
-
-    // Create provider
-    let gen_provider = flint_asset_gen::providers::create_provider(provider_name, &config)?;
-
-    println!(
-        "Generating {} '{}' via {}...",
-        kind, asset_name, provider_name
-    );
-
-    if let Some(ref s) = style {
-        println!(
-            "  Style: {} (prompt enriched with palette + constraints)",
-            s.name
-        );
-    }
-
-    // Show the prompt that will be used
-    let prompt = gen_provider.build_prompt(&request, style.as_ref());
-    println!("  Prompt: {}", prompt);
-
-    // Generate
-    let out_dir = output_dir.as_deref().unwrap_or(".flint/generated");
-
-    let result = gen_provider.generate(&request, style.as_ref(), Path::new(out_dir))?;
-
-    println!("  Downloaded: {}", result.output_path);
-
-    // Post-generation validation for models
-    if kind == AssetKind::Model {
-        println!("  Validating...");
-        match flint_asset_gen::validate::validate_model(
-            Path::new(&result.output_path),
-            style.as_ref(),
-        ) {
-            Ok(report) => {
-                for check in &report.checks {
-                    let icon = match check.status {
-                        flint_asset_gen::validate::CheckStatus::Pass => "OK",
-                        flint_asset_gen::validate::CheckStatus::Warn => "WARN",
-                        flint_asset_gen::validate::CheckStatus::Fail => "FAIL",
-                    };
-                    println!("    {}: {}  {}", check.name, check.detail, icon);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Validation skipped: {}", e);
-            }
+        AssetCommands::Where { kind, name, scene } => {
+            super::asset_where::run(kind, &name, scene.as_deref(), output::json())
         }
     }
-
-    // Store in content-addressed storage and register sidecar metadata
-    let registered = register_generated_asset(&request, &result)?;
-    println!("  Stored: {}", registered.hash);
-    println!("  Sidecar: {}", registered.sidecar_path.display());
-
-    println!("  Done in {:.1}s", result.duration_secs);
-    Ok(())
-}
-
-fn run_manifest(output: &str, assets_dir: &str) -> Result<()> {
-    let manifest =
-        flint_asset_gen::manifest::BuildManifest::from_assets_directory(Path::new(assets_dir))
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    let output_path = Path::new(output);
-    manifest
-        .save(output_path)
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    println!(
-        "Build manifest: {} entries -> {}",
-        manifest.entries.len(),
-        output
-    );
-    for entry in &manifest.entries {
-        println!(
-            "  {} ({}) via {} [{}]",
-            entry.name, entry.asset_type, entry.provider, entry.content_hash
-        );
-    }
-    Ok(())
-}
-
-fn run_regenerate(
-    name: &str,
-    seed: Option<u64>,
-    provider_override: Option<String>,
-    style_name: Option<String>,
-    output_dir: Option<String>,
-) -> Result<()> {
-    // Look up the existing asset in catalog for its metadata
-    let catalog = AssetCatalog::load_from_directory("assets")?;
-    let meta = catalog
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Asset '{}' not found in catalog", name))?;
-
-    // Extract original generation info from properties
-    let original_prompt = meta
-        .properties
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let original_provider = meta
-        .properties
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("mock")
-        .to_string();
-
-    // Determine asset kind from type
-    let kind = match meta.asset_type {
-        AssetType::Texture => AssetKind::Texture,
-        AssetType::Mesh => AssetKind::Model,
-        AssetType::Audio => AssetKind::Audio,
-        _ => anyhow::bail!("Cannot regenerate asset type: {:?}", meta.asset_type),
-    };
-
-    let provider_name = provider_override.as_deref().unwrap_or(&original_provider);
-
-    println!(
-        "Regenerating '{}' ({}) via {}...",
-        name, kind, provider_name
-    );
-    if !original_prompt.is_empty() {
-        println!("  Original prompt: {}", original_prompt);
-    }
-
-    // Use the same description/prompt, with optional new seed
-    run_generate(
-        match kind {
-            AssetKind::Texture => "texture",
-            AssetKind::Model => "model",
-            AssetKind::Audio => "audio",
-        },
-        &original_prompt,
-        Some(name.to_string()),
-        Some(provider_name.to_string()),
-        style_name,
-        1024,
-        1024,
-        seed,
-        None,
-        output_dir,
-        None,
-    )
-}
-
-fn run_job(cmd: JobCommands) -> Result<()> {
-    let store = JobStore::default_store();
-
-    match cmd {
-        JobCommands::Status { id } => {
-            let job = store.load(&id).map_err(|e| anyhow::anyhow!("{}", e))?;
-
-            println!("Job: {}", job.id);
-            println!("  Provider: {}", job.provider);
-            println!("  Asset: {}", job.asset_name);
-            println!("  Status: {:?}", job.status);
-            println!("  Progress: {}%", job.progress);
-            println!("  Submitted: {}", job.submitted_at);
-            if let Some(ref prompt) = job.prompt {
-                println!("  Prompt: {}", prompt);
-            }
-            if let Some(ref err) = job.error {
-                println!("  Error: {}", err);
-            }
-            if let Some(ref path) = job.output_path {
-                println!("  Output: {}", path);
-            }
-            Ok(())
-        }
-        JobCommands::List => {
-            let jobs = store.list().map_err(|e| anyhow::anyhow!("{}", e))?;
-
-            if jobs.is_empty() {
-                println!("No generation jobs found.");
-                return Ok(());
-            }
-
-            println!("{} job(s):\n", jobs.len());
-            for job in &jobs {
-                println!(
-                    "  {} ({}) {} {:?} {}%",
-                    job.id, job.provider, job.asset_name, job.status, job.progress
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-fn run_validate(path: &str, style_name: Option<&str>) -> Result<()> {
-    let asset_path = Path::new(path);
-    if !asset_path.exists() {
-        anyhow::bail!("File not found: {}", path);
-    }
-
-    let style = match style_name {
-        Some(s) => Some(StyleGuide::find(s).map_err(|e| anyhow::anyhow!("{}", e))?),
-        None => None,
-    };
-
-    let report = flint_asset_gen::validate::validate_model(asset_path, style.as_ref())
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-    report.print_summary();
-
-    if !report.passed {
-        std::process::exit(1);
-    }
-
-    Ok(())
 }
 
 fn run_import(path: &str, name: Option<String>, tags: Option<String>) -> Result<()> {
@@ -555,7 +153,7 @@ fn run_import(path: &str, name: Option<String>, tags: Option<String>) -> Result<
     let mut meta = match ext.as_str() {
         "glb" | "gltf" => {
             let result = import_gltf(path)?;
-            println!(
+            say!(
                 "Imported: {} mesh(es), {} texture(s), {} material(s)",
                 result.meshes.len(),
                 result.textures.len(),
@@ -592,26 +190,61 @@ fn run_import(path: &str, name: Option<String>, tags: Option<String>) -> Result<
         meta.tags = tag_str.split(',').map(|t| t.trim().to_string()).collect();
     }
 
-    // Store in content-addressed storage
-    let store = ContentStore::new(".flint/assets");
+    // Store in the project's content-addressed storage (#179)
+    let project = Project::current()?;
+    let store = ContentStore::new(project.store_dir());
     store.store(source_path)?;
 
-    // Write sidecar .asset.toml
-    let sidecar_path = write_asset_sidecar(&meta)?;
+    // Write sidecar .asset.toml into the project's catalog
+    let sidecar_path = write_sidecar(&meta, &project.catalog_dir())?;
 
-    println!("Asset '{}' registered.", meta.name);
-    println!("  Hash: {}", meta.hash);
-    println!("  Type: {:?}", meta.asset_type);
-    println!("  Sidecar: {}", sidecar_path.display());
-
+    say!("Asset '{}' registered.", meta.name);
+    say!("  Hash: {}", meta.hash);
+    say!("  Type: {:?}", meta.asset_type);
+    say!("  Stored in: {}", Project::display(&project.store_dir()));
+    say!("  Sidecar: {}", sidecar_path.display());
+    output::when_json(|| {
+        json!({
+            "name": meta.name,
+            "type": format!("{:?}", meta.asset_type).to_lowercase(),
+            "hash": meta.hash,
+            "tags": meta.tags,
+            "sidecar": sidecar_path.display().to_string().replace('\\', "/"),
+        })
+    });
     Ok(())
 }
 
-fn run_list(type_filter: Option<String>, tag_filter: Option<String>, format: &str) -> Result<()> {
-    let catalog = AssetCatalog::load_from_directory("assets")?;
+/// An asset's sidecar, `<catalog>/<kind folder>/<name>.asset.toml`: the
+/// file flint-asset-gen's `write_asset_sidecar_with_root` writes for a
+/// generated one, written here so `asset import` is the kernel's and needs
+/// no ai package (#1333). `tests::an_imports_sidecar_is_the_one_asset_gen_writes`
+/// holds the two to the same bytes.
+fn write_sidecar(meta: &AssetMeta, catalog: &Path) -> Result<std::path::PathBuf> {
+    #[derive(serde::Serialize)]
+    struct Sidecar<'a> {
+        asset: &'a AssetMeta,
+    }
+    let folder = match meta.asset_type {
+        AssetType::Mesh => "meshes",
+        AssetType::Texture => "textures",
+        AssetType::Material => "materials",
+        AssetType::Audio => "audio",
+        AssetType::Script => "scripts",
+    };
+    let dir = catalog.join(folder);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.asset.toml", meta.name));
+    std::fs::write(&path, toml::to_string_pretty(&Sidecar { asset: meta })?)?;
+    Ok(path)
+}
 
-    if catalog.is_empty() {
-        println!("No assets found in assets/");
+fn run_list(type_filter: Option<String>, tag_filter: Option<String>, format: &str) -> Result<()> {
+    let catalog_dir = Project::current()?.catalog_dir();
+    let catalog = AssetCatalog::load_from_directory(&catalog_dir)?;
+
+    if catalog.is_empty() && !output::json() {
+        say!("No assets found in {}", Project::display(&catalog_dir));
         return Ok(());
     }
 
@@ -629,7 +262,7 @@ fn run_list(type_filter: Option<String>, tag_filter: Option<String>, format: &st
             .collect()
     };
 
-    if format == "json" {
+    if output::format_or_json(format) == "json" {
         let items: Vec<serde_json::Value> = assets
             .iter()
             .map(|a| {
@@ -641,11 +274,11 @@ fn run_list(type_filter: Option<String>, tag_filter: Option<String>, format: &st
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&items)?);
+        output::document(&serde_json::Value::Array(items));
     } else {
-        println!("{} asset(s):\n", assets.len());
+        say!("{} asset(s):\n", assets.len());
         for asset in &assets {
-            println!(
+            say!(
                 "  {} ({:?}) [{}]",
                 asset.name,
                 asset.asset_type,
@@ -658,26 +291,37 @@ fn run_list(type_filter: Option<String>, tag_filter: Option<String>, format: &st
 }
 
 fn run_info(name: &str) -> Result<()> {
-    let catalog = AssetCatalog::load_from_directory("assets")?;
+    let catalog = AssetCatalog::load_from_directory(Project::current()?.catalog_dir())?;
 
     match catalog.get(name) {
         Some(meta) => {
-            println!("Asset: {}", meta.name);
-            println!("  Type: {:?}", meta.asset_type);
-            println!("  Hash: {}", meta.hash);
+            output::when_json(|| {
+                json!({
+                    "name": meta.name,
+                    "type": format!("{:?}", meta.asset_type).to_lowercase(),
+                    "hash": meta.hash,
+                    "source": meta.source_path,
+                    "format": meta.format,
+                    "tags": meta.tags,
+                    "properties": serde_json::to_value(&meta.properties).unwrap_or_default(),
+                })
+            });
+            say!("Asset: {}", meta.name);
+            say!("  Type: {:?}", meta.asset_type);
+            say!("  Hash: {}", meta.hash);
             if let Some(ref source) = meta.source_path {
-                println!("  Source: {}", source);
+                say!("  Source: {}", source);
             }
             if let Some(ref fmt) = meta.format {
-                println!("  Format: {}", fmt);
+                say!("  Format: {}", fmt);
             }
             if !meta.tags.is_empty() {
-                println!("  Tags: {}", meta.tags.join(", "));
+                say!("  Tags: {}", meta.tags.join(", "));
             }
             if !meta.properties.is_empty() {
-                println!("  Properties:");
+                say!("  Properties:");
                 for (key, value) in &meta.properties {
-                    println!("    {}: {}", key, value);
+                    say!("    {}: {}", key, value);
                 }
             }
         }
@@ -689,155 +333,223 @@ fn run_info(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The batch a batch strategy hands the missing assets to: the one a
+/// package of the run registered, else the package that serves the
+/// strategy, named from its manifest.
+pub(super) fn batch_of(points: &Points, strategy: &str) -> Result<fn(Batch) -> Result<()>> {
+    match points.get::<BatchResolve>() {
+        Some(BatchResolve(resolve)) => Ok(*resolve),
+        None => Err(super::absent::missing_served(&format!(
+            "asset resolve --strategy {strategy}"
+        ))),
+    }
+}
+
 fn run_resolve(
     scene_path: &str,
     strategy_str: &str,
     style_name: Option<&str>,
     output_dir: Option<&str>,
+    max_cost: Option<f64>,
+    schemas: &[String],
 ) -> Result<()> {
     // Check for batch strategies (ai_generate, human_task, ai_then_human)
-    let batch_strategy = match strategy_str {
-        "ai_generate" => Some(flint_asset_gen::batch::BatchStrategy::AiGenerate),
-        "human_task" => Some(flint_asset_gen::batch::BatchStrategy::HumanTask),
-        "ai_then_human" => Some(flint_asset_gen::batch::BatchStrategy::AiThenHuman),
-        _ => None,
-    };
-
-    if let Some(batch_strat) = batch_strategy {
-        let config = FlintConfig::load().unwrap_or_else(|_| FlintConfig {
-            providers: HashMap::new(),
-            generation: Default::default(),
-        });
-
-        let style = match style_name.or_else(|| config.default_style()) {
-            Some(s) => StyleGuide::find(s).ok(),
-            None => None,
-        };
-
-        let out = output_dir.unwrap_or(".flint/generated");
-
-        flint_asset_gen::batch::resolve_scene(
-            scene_path,
-            batch_strat,
-            style.as_ref(),
-            &config,
-            out,
-        )
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
-
-        return Ok(());
-    }
-
-    // Existing catalog-based resolution
+    let batch = BATCH_STRATEGIES.contains(&strategy_str);
     let strategy = match strategy_str {
-        "strict" => ResolutionStrategy::Strict,
-        "placeholder" => ResolutionStrategy::Placeholder,
+        "strict" => Some(ResolutionStrategy::Strict),
+        "placeholder" => Some(ResolutionStrategy::Placeholder),
+        _ if batch => None,
         _ => anyhow::bail!(
             "Unknown strategy: {} (use 'strict', 'placeholder', 'ai_generate', 'human_task', 'ai_then_human')",
             strategy_str
         ),
     };
+    // A batch strategy is a package's: a run without it names the package
+    // from its manifest, before the scene is read (#1333, #1572)
+    let resolve = match batch {
+        true => Some(batch_of(crate::points(), strategy_str)?),
+        false => None,
+    };
 
-    let catalog = AssetCatalog::load_from_directory("assets")?;
-    let resolver = AssetResolver::new(strategy);
-
-    // Load and scan scene for asset references
-    let content = std::fs::read_to_string(scene_path)?;
-    let scene: toml::Value = toml::from_str(&content)?;
-
-    let mut found = 0usize;
-    let mut missing = 0usize;
-
-    for reference in collect_scene_asset_references(&scene) {
-        let asset_ref = flint_asset::AssetRef::ByName(reference.name.clone());
-        let result = resolver.resolve(&asset_ref, &catalog);
-        if result.is_found() {
-            found += 1;
-        } else {
-            missing += 1;
-            println!(
-                "  Missing: {}.{} -> \"{}\"",
-                reference.entity, reference.field, reference.name
-            );
-        }
+    // The scene's project's catalog, not the working directory's (#179),
+    // and every `asset` field its schemas declare (#968).
+    let project = Project::for_path(Path::new(scene_path))?;
+    let catalog = AssetCatalog::load_from_directory(project.catalog_dir())?;
+    let references = scene_asset_references(scene_path, schemas, &project, &catalog)?;
+    let found = references.iter().filter(|r| r.found.is_some()).count();
+    for reference in &references {
+        say!("{}", reference.line());
     }
 
-    println!("\nResolution: {} found, {} missing", found, missing);
-
-    if missing > 0 && strategy == ResolutionStrategy::Strict {
-        std::process::exit(1);
+    if let Some(resolve) = resolve {
+        return resolve(Batch {
+            scene: scene_path,
+            strategy: strategy_str,
+            style: style_name,
+            output_dir,
+            max_cost,
+            references: references.len(),
+            found,
+            missing: references
+                .iter()
+                .filter(|r| r.found.is_none())
+                .map(|r| MissingAsset {
+                    place: r.place(),
+                    field: r.field(),
+                    field_of: r.field_of(),
+                    name: r.name.clone(),
+                    kinds: r.kinds.clone(),
+                    json: r.json(),
+                })
+                .collect(),
+        });
     }
 
+    let strategy = strategy.expect("a catalog strategy");
+    let missing: Vec<&SceneAssetReference> =
+        references.iter().filter(|r| r.found.is_none()).collect();
+    say!("\nResolution: {} found, {} missing", found, missing.len());
+    let failed = !missing.is_empty() && strategy == ResolutionStrategy::Strict;
+    output::when_json(|| {
+        json!({
+            "scene": scene_path,
+            "strategy": strategy_str,
+            "found": found,
+            "missing": missing.iter().map(|r| r.json()).collect::<Vec<_>>(),
+            "references": references.iter().map(|r| r.json()).collect::<Vec<_>>(),
+            "valid": !failed,
+        })
+    });
+
+    if failed {
+        return Err(output::failed());
+    }
     Ok(())
 }
 
+/// One asset a scene names, and where it was found (#968).
 #[derive(Debug, Clone)]
 struct SceneAssetReference {
-    entity: String,
-    field: String,
+    /// The entity it is written on, or `None` for a scene table.
+    entity: Option<String>,
+    /// The component, or the scene table.
+    table: String,
+    /// The field's path inside it.
+    path: String,
     name: String,
+    kinds: Vec<flint_core::project::AssetKind>,
+    /// `catalog`, or the file the engine loads; `None` when nothing holds it.
+    found: Option<String>,
+    /// Why nothing holds it: every path tried, or that an `asset_def`
+    /// declares it and it is not made yet.
+    why_missing: Option<String>,
 }
 
-fn collect_scene_asset_references(scene: &toml::Value) -> Vec<SceneAssetReference> {
-    let mut refs = Vec::new();
+impl SceneAssetReference {
+    /// `model.asset`, or `environment.skybox` for a scene table.
+    fn field(&self) -> String {
+        format!("{}.{}", self.table, self.path)
+    }
 
-    let Some(entities) = scene.get("entities").and_then(|e| e.as_table()) else {
-        return refs;
-    };
-
-    for (entity_name, entity_data) in entities {
-        let Some(table) = entity_data.as_table() else {
-            continue;
-        };
-
-        // Legacy top-level references
-        for field in ["mesh", "texture", "material", "audio", "script"] {
-            push_ref_if_string(table, entity_name, field, field, &mut refs);
-        }
-
-        // Current component references
-        if let Some(model) = table.get(comp::MODEL).and_then(|v| v.as_table()) {
-            push_ref_if_string(model, entity_name, "asset", "model.asset", &mut refs);
-        }
-
-        if let Some(material) = table.get(comp::MATERIAL).and_then(|v| v.as_table()) {
-            push_ref_if_string(
-                material,
-                entity_name,
-                "texture",
-                "material.texture",
-                &mut refs,
-            );
-        }
-
-        if let Some(sprite) = table.get(comp::SPRITE).and_then(|v| v.as_table()) {
-            push_ref_if_string(sprite, entity_name, "texture", "sprite.texture", &mut refs);
-        }
-
-        if let Some(audio) = table.get(comp::AUDIO_SOURCE).and_then(|v| v.as_table()) {
-            push_ref_if_string(audio, entity_name, "file", "audio_source.file", &mut refs);
+    /// The entity, or `[environment]` for a scene table.
+    fn place(&self) -> String {
+        match &self.entity {
+            Some(entity) => entity.clone(),
+            None => format!("[{}]", self.table),
         }
     }
 
-    refs
-}
-
-fn push_ref_if_string(
-    table: &toml::map::Map<String, toml::Value>,
-    entity_name: &str,
-    key: &str,
-    field_name: &str,
-    refs: &mut Vec<SceneAssetReference>,
-) {
-    if let Some(name) = table.get(key).and_then(|v| v.as_str()) {
-        if !name.is_empty() {
-            refs.push(SceneAssetReference {
-                entity: entity_name.to_string(),
-                field: field_name.to_string(),
-                name: name.to_string(),
-            });
+    /// `crate.model.asset`, or `[environment].skybox`.
+    fn field_of(&self) -> String {
+        match &self.entity {
+            Some(entity) => format!("{entity}.{}", self.field()),
+            None => format!("[{}].{}", self.table, self.path),
         }
     }
+
+    fn line(&self) -> String {
+        match (&self.found, &self.why_missing) {
+            (Some(found), _) => format!(
+                "  Found: {} -> \"{}\" ({found})",
+                self.field_of(),
+                self.name
+            ),
+            (None, why) => format!(
+                "  Missing: {} -> \"{}\"{}",
+                self.field_of(),
+                self.name,
+                why.as_deref()
+                    .map(|why| format!(" ({why})"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        json!({
+            "entity": self.entity,
+            "table": self.table,
+            "field": self.field(),
+            "name": self.name,
+            "kinds": self.kinds.iter().map(|k| k.label()).collect::<Vec<_>>(),
+            "found": self.found,
+            "missing": self.why_missing,
+        })
+    }
+}
+
+/// Every asset the scene at `scene_path` names, from its schemas (#968):
+/// each field the loaded schemas type `asset`, through arrays and tables,
+/// in every entity (prefabs expanded) and scene table, as
+/// [`flint_scene::asset_references`] walks them. Each is found in the
+/// project's asset catalog by name, else as the engine finds it (a file,
+/// or a model or texture in the catalog and store).
+fn scene_asset_references(
+    scene_path: &str,
+    schemas: &[String],
+    project: &Project,
+    catalog: &AssetCatalog,
+) -> Result<Vec<SceneAssetReference>> {
+    let (registry, _) = super::common_args::load_schemas(Some(scene_path), schemas)?;
+    // With no schema nothing is known to name an asset, and a report of
+    // nothing found would read as a scene with nothing to make
+    if registry.component_names().is_empty() {
+        anyhow::bail!(
+            "no component schemas were found for {scene_path}, so no field is known to name \
+             an asset; pass --schemas <dir> (the engine's is `schemas/`, a game's \
+             `engine/schemas`) or list them in flint.toml's [project] schemas"
+        );
+    }
+    let resolver = AssetResolver::new(ResolutionStrategy::Strict);
+    let walked = flint_scene::asset_references(Path::new(scene_path), &registry, project)
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+    Ok(walked
+        .into_iter()
+        .map(|r| {
+            let catalogued = resolver
+                .resolve(&flint_asset::AssetRef::ByName(r.name.clone()), catalog)
+                .is_found();
+            let (found, why_missing) = match r.located {
+                _ if catalogued => (Some("catalog".to_string()), None),
+                flint_scene::Located::File(path) => (Some(flint_core::project::shown(&path)), None),
+                flint_scene::Located::Catalog => (Some("catalog".to_string()), None),
+                flint_scene::Located::Declared => (
+                    None,
+                    Some("an asset_def declares it; not made yet".to_string()),
+                ),
+                flint_scene::Located::Missing { tried } => (None, Some(tried)),
+            };
+            SceneAssetReference {
+                entity: r.entity,
+                table: r.table,
+                path: r.field,
+                name: r.name,
+                kinds: r.kinds,
+                found,
+                why_missing,
+            }
+        })
+        .collect())
 }
 
 fn guess_asset_type(ext: &str) -> AssetType {

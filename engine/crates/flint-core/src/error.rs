@@ -17,6 +17,11 @@ pub enum FlintError {
     #[error("Schema not found: {0}")]
     SchemaNotFound(String),
 
+    /// The schema directories could not be named (a missing one, or a
+    /// manifest that doesn't read): [`crate::project::schema_dirs`].
+    #[error(transparent)]
+    SchemaDirs(#[from] crate::project::SchemaDirsError),
+
     #[error("Validation error: {0}")]
     ValidationError(String),
 
@@ -44,8 +49,23 @@ pub enum FlintError {
     #[error("Duplicate entity name: {0}")]
     DuplicateEntityName(String),
 
-    #[error("Invalid field type: expected {expected}, got {got}")]
-    InvalidFieldType { expected: String, got: String },
+    /// `set_parent(child, parent)` refused because `parent` is `child` or
+    /// one of its descendants (#680). `chain` is the walk from `parent` up
+    /// to `child`, by name: `[child]` for an entity given itself.
+    #[error("{}", parent_cycle_message(.child, .parent, .chain))]
+    ParentCycle {
+        child: String,
+        parent: String,
+        chain: Vec<String>,
+    },
+
+    /// `field` is the dotted path inside the component (ADR 0115).
+    #[error("Invalid field type: `{field}` expected {expected}, got {got}")]
+    InvalidFieldType {
+        field: String,
+        expected: String,
+        got: String,
+    },
 
     #[error("Missing required field: {0}")]
     MissingRequiredField(String),
@@ -58,8 +78,12 @@ pub enum FlintError {
         value: f64,
     },
 
-    #[error("Invalid enum value: {value} is not one of {allowed:?}")]
-    InvalidEnumValue { value: String, allowed: Vec<String> },
+    #[error("Invalid enum value: `{field}` = \"{value}\" is not one of {allowed:?}")]
+    InvalidEnumValue {
+        field: String,
+        value: String,
+        allowed: Vec<String>,
+    },
 
     #[error("Constraint violation: {0}")]
     ConstraintViolation(String),
@@ -93,6 +117,9 @@ pub enum FlintError {
 
     #[error("Generation error: {0}")]
     GenerationError(String),
+
+    #[error("Project error: {0}")]
+    ProjectError(#[from] crate::project::ProjectError),
 }
 
 /// Result type alias for Flint operations
@@ -107,5 +134,47 @@ impl From<toml::de::Error> for FlintError {
 impl From<toml::ser::Error> for FlintError {
     fn from(err: toml::ser::Error) -> Self {
         FlintError::TomlSerError(err.to_string())
+    }
+}
+
+/// [`FlintError::ParentCycle`]'s message: `parent = "lamp"` on `lamp`
+/// itself, or the chain that would close into a loop.
+fn parent_cycle_message(child: &str, parent: &str, chain: &[String]) -> String {
+    if chain.len() <= 1 {
+        format!("Parent cycle: `{child}` can't be parented to itself")
+    } else {
+        format!(
+            "Parent cycle: `{child}` can't be parented to `{parent}`, which is below it \
+             ({}, each the child of the next)",
+            chain.join(" -> ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parent_cycle_names_every_entity_on_the_loop() {
+        let itself = FlintError::ParentCycle {
+            child: "lamp".into(),
+            parent: "lamp".into(),
+            chain: vec!["lamp".into()],
+        };
+        assert_eq!(
+            itself.to_string(),
+            "Parent cycle: `lamp` can't be parented to itself"
+        );
+        let two = FlintError::ParentCycle {
+            child: "cart".into(),
+            parent: "wheel".into(),
+            chain: vec!["wheel".into(), "axle".into(), "cart".into()],
+        };
+        assert_eq!(
+            two.to_string(),
+            "Parent cycle: `cart` can't be parented to `wheel`, which is below it \
+             (wheel -> axle -> cart, each the child of the next)"
+        );
     }
 }

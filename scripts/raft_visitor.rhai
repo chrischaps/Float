@@ -56,7 +56,7 @@ fn sstep(t) {
 }
 
 fn on_update() {
-    let me = this_entity();
+    let me = self_entity();
     let dt = delta_time();
     if dt <= 0.0 { return; }
 
@@ -289,8 +289,9 @@ fn on_update() {
     set_position(raft2, vx, cur_y, vz);
     set_rotation(raft2, cur_pitch, yaw_deg, cur_roll);
 
-    // ── Faint water voice while it's near (spatial cap is 25 m, so
-    //    beyond 30 m we don't even ask) ──────────────────────────────
+    // ── Faint water voice while it's near (placed at the default 25 m
+    //    reach, so beyond 30 m we don't even ask; a max_distance
+    //    option would carry it further) ──────────────────────────────
     if dist < 30.0 {
         lap_t -= dt;
         if lap_t <= 0.0 {

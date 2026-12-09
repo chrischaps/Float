@@ -1,8 +1,11 @@
-//! Event bus for broadcasting game events
+//! The frame's queue of game events
 
 use crate::event::GameEvent;
 
-/// A simple event queue that systems push to and consumers drain
+/// The frame's game events, in the order they happened. The player owns one
+/// (#727): physics pushes its contacts into it at each fixed step, and
+/// extensions, style tweens and scripts' `fire_event` push their own; the
+/// frame drains it once, before the scripts run, for scripts and audio.
 #[derive(Default)]
 pub struct EventBus {
     events: Vec<GameEvent>,
@@ -32,6 +35,11 @@ impl EventBus {
     pub fn len(&self) -> usize {
         self.events.len()
     }
+
+    /// Keep only the events `keep` says to, in order
+    pub fn retain(&mut self, keep: impl FnMut(&GameEvent) -> bool) {
+        self.events.retain(keep);
+    }
 }
 
 #[cfg(test)]
@@ -46,8 +54,9 @@ mod tests {
 
         bus.push(GameEvent::ActionPressed("jump".into()));
         bus.push(GameEvent::CollisionStarted {
-            entity_a: EntityId::new(),
-            entity_b: EntityId::new(),
+            entity_a: EntityId::from_raw(1),
+            entity_b: EntityId::from_raw(2),
+            contact: None,
         });
 
         assert_eq!(bus.len(), 2);

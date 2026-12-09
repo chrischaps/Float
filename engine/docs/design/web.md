@@ -2,7 +2,7 @@
 
 Status: M0 spike (#95), async startup (#99), the vfs (#97), platform shims
 (#100), sound (#101), game bundles (#98), first light (#102),
-[play.chaps.dev](#playchapsdev-103) (#103), [Flint Kart](#flint-kart-104)
+[play.chaps.dev](#playchapsdev-103) (#103; [its own repo](#the-site-leaves-the-engine-1813) since #1813), [Flint Kart](#flint-kart-104)
 (#104), Firefox's frame rate ([#121](#firefoxs-cadence-121)) and phone frame pacing ([#140](#frame-rate-on-phones-140)) done, epic #94. The browser entry runs the real `PlayerApp`: it fetches a game bundle
 with a progress bar, serves every read from it through the vfs, opens the
 WebGPU device without blocking and draws to a page canvas that follows the
@@ -21,8 +21,6 @@ rustup target add wasm32-unknown-unknown
 cargo check --target wasm32-unknown-unknown -p flint-player   # the whole player
 cd crates/flint-player
 trunk serve                 # http://127.0.0.1:8080, the player on the First Light scene
-trunk serve shims.html      # the shim check (#100): sky clear, time, pad, rebinds;
-                            #   sound behind a Begin click (#101)
 trunk build --release       # dist/, with wasm-opt -Oz (trunk fetches binaryen)
 trunk build --release --cargo-profile web-release   # what the site ships (#123, Size)
 ```
@@ -30,9 +28,12 @@ trunk build --release --cargo-profile web-release   # what the site ships (#123,
 CI keeps this compiling (#96). The `wasm32 check` job in
 `.github/workflows/ci.yml` runs `scripts/wasm-check.sh` on every PR: a wasm32
 clippy pass over `flint-player` and the workspace crates it links, with every
-lint off but `disallowed_methods`, configured in
-`scripts/wasm-clippy/clippy.toml` to deny `Instant::now`, `SystemTime::now`
-and their `elapsed()`. Those are the calls that compile but panic. #100
+lint off but `disallowed_methods`: the root `clippy.toml`'s list (reads past
+the vfs, `as_float`, the wgpu seams), which native `cargo clippy` reads too,
+plus `scripts/wasm-clippy/wasm-only.toml`, which denies `Instant::now`,
+`SystemTime::now` and their `elapsed()` (#761: on native `web_time::Instant`
+is `std::time::Instant`, so only a wasm build can tell them apart). Those are
+the calls that compile but panic. #100
 moved the 32 sites that predated the check to `web-time` and removed
 their allows, so a std time call in a runtime crate now fails the check.
 
@@ -50,11 +51,14 @@ the query string instead of clap:
 | `scene=<url>` | `<scene>` | with `bundle`: a scene inside it instead of the manifest's. Without: a scene TOML fetched relative to the page. Default `scenes/web_first_light.scene.toml`, copied from `web/scenes/` by trunk |
 | `msaa=1\|4` | `--msaa` | scene-pass MSAA |
 | `scale=<f>\|auto` | `--render-scale` | the 3D scene's render scale ([Render scale](#render-scale-122)). By default a page draws the scene at no more than DPR 1.5 and the HUD at the full DPR; a number from 0.25 to 1 draws at that scale whatever the DPR (`scale=1` is native); `auto` keeps the cap and steps under it to hold 60 fps |
+| `style=<word>` | `--style` | a registered style over the scene's post-processing (#328), e.g. `style=ascii:cell=12`; repeat the key for more (`style=ascii&style=invert`). Kept through scene transitions; a bad word is a console warning, not a page that won't start |
 | `width=&height=` | `--width --height` | fix the canvas to that many CSS pixels; otherwise it fills the page |
 | `frame_step=<s>` | `--frame-step` | step game time exactly s seconds a frame |
 | `hold_at=<s>` | (`--screenshot-at`) | stop game time at s seconds (`PlayerApp::hold_at`), so a page holds an exact moment for a screenshot |
 | `perf=1\|cpu` | `--perf` | the perf readout in a corner (#120): frame times, each phase's CPU time, the slowest scripts and each pass's GPU time ([The perf readout](#the-perf-readout-120)) |
+| `mix=old` | | the mix as before #138, to compare: placed sounds on kira spatial tracks, and every sound mixed whether anyone can hear it or not ([A cheaper mix](#a-cheaper-mix-138)) |
 | `fps=30\|60\|auto\|native` | | which refreshes are drawn ([Frame rate on phones](#frame-rate-on-phones-140)). A rate is a whole number of refreshes (30 is every other at 60 Hz, every fourth at 120); `auto` draws every refresh while the frames hold it and drops to a rate they hold when they don't; `native` is every refresh, unpaced. Default `auto` where the primary pointer is a finger (`pointer: coarse`), `native` elsewhere |
+| `begin=auto` | | lift the Begin gate as soon as it is ready, with no click (#381), for a measuring driver (`tools/web-perf/run.mjs`). With no gesture the browser refuses the pointer lock, sound starts only where autoplay is allowed, and the full-screen switch, which rides on a real click, stays off |
 | `loop=poll` | | winit's flat-out `ControlFlow::Poll`, as before #121, to compare against the default of one frame per `requestAnimationFrame` ([Firefox's cadence](#firefoxs-cadence-121)) |
 
 The engine schemas are compiled in (`build.rs` embeds `schemas/components`
@@ -189,24 +193,34 @@ while the vfs left file-reading code dead).
 
 ## play.chaps.dev (#103)
 
+> **Since #1813 the site is its own repo**,
+> [chrischaps/play.chaps.dev](https://github.com/chrischaps/play.chaps.dev).
+> The steps below still run, in that repo's `deploy.yml`, on a Flint
+> checkout at the commit its `games.toml` pins (`[flint] ref`). `games.toml`
+> and `build.py` moved there. Here, `play.yml` became the "Web trial": the
+> player built the same way and Sun Prints exported with it, deploying
+> nothing. See [The site leaves the engine](#the-site-leaves-the-engine-1813).
+
 **One address for every game.** `play.chaps.dev/?game=float` plays SET +
 DRIFT, and the next game is one more `?game=`. A subdomain per game was the
 other choice. One site wins because the player is the same 7 MB of wasm for
 every game, so a visitor who has played one has the engine cached for the
 next. It also needs one DNS record and one Pages site, and a new game is a
-few lines in `tools/play-site/games.toml`, not a new repo.
+few lines in the site's `games.toml`, not a new repo.
 
 **What the site is.** `.github/workflows/play.yml` builds it on every push
 to `main` that touches the player, and on a manual run:
 
 1. `trunk build --release --cargo-profile web-release` in
    `crates/flint-player`, the player page (the profile is under Size);
-2. `cargo build -p flint-cli`, for `flint bundle`;
+2. `cargo build -p flint-cli`, for `flint export web`;
 3. `python tools/play-site/build.py`, which fetches each game in
-   `games.toml` at its pinned commit (a GitHub tarball; nothing to clone),
-   packs it with `flint bundle --name <id>` into `games/<id>/`, and writes
-   `games.json` (what the page shows) and `built-from.txt` (the Flint
-   commit and each game's);
+   `games.toml` at its pinned commit (a GitHub tarball; nothing to clone)
+   and runs `flint export web <game> --out site --player <dist> --name <id>
+   --meta ...` on it ([#106](#flint-export-web-106)): the player into the
+   site root, the bundles into `games/<id>/`, the game's entry into
+   `games.json` (what the page shows). It then writes `built-from.txt` (the
+   Flint commit and each game's);
 4. `actions/upload-pages-artifact` and `actions/deploy-pages`. This repo's
    Pages site serves the result, with `play.chaps.dev` as its custom domain.
 
@@ -222,11 +236,23 @@ can't change or break the site between Flint deploys. Moving a game forward
 means changing its `ref`. Float is pinned to its `engine-catchup` branch
 (#102): the engine subtree at Flint `main`, plus its `bundle.toml`.
 
+**A game in this repo** (#430) gives `path`, a folder in the Flint
+checkout, in place of `repo` and `ref`. `build.py` exports it from where it
+is, so it plays at the commit the site is built from and needs no pin:
+every deploy then checks an engine feature in a real browser at the
+engine's own commit. Sun Prints (`tools/play-site/sunprint/`,
+`?game=sunprint`) is the first: a garden whose whole look is a
+user-authored style, a cyanotype in a `.shader.toml` and two WGSL passes,
+which on the web only the browser compiles (#415). `build.py --only
+sunprint` builds just that game for a local trial.
+
 **The doorway.** Before any wasm is fetched, an inline script in
 `index.html` decides whether this visit can play:
 
 - no `?game=` (or `bundle`/`scene`) and a `games.json` beside the page:
-  the chooser, a card per game with its poster;
+  the chooser, a card per game with its poster. A `games.json` of one game
+  (a `flint export web` folder) plays that game instead: the doorway writes
+  its `?game=` into the address before it opens;
 - a `?game=` the site doesn't have: the chooser, saying so;
 - no `navigator.gpu`, or no adapter from `requestAdapter()`: the game's
   film from chaps.dev, full-bleed and muted, with the reason and the
@@ -240,8 +266,7 @@ means changing its `ref`. Float is pinned to its `engine-catchup` branch
 can play. Its `pattern_preload` preloads only the 90 KB JS glue. Trunk's
 default loader also preloads the wasm, so even a browser that can't play
 would have downloaded the whole wasm (7 MB). Under `trunk serve` there is no `games.json`
-and the page plays what the query names, as before. `shims.html` has no
-doorway, so it awaits `undefined` and starts at once.
+and the page plays what the query names, as before.
 
 **Embed.** `?game=float&embed=1` is for iframes. It shows the world and its
 Begin button, with the progress hairline centred low, and no wordmark,
@@ -283,6 +308,81 @@ stood in for by Firefox on Windows with WebGPU turned off, which takes the
 same path. A threaded AudioWorklet build would need cross-origin isolation
 headers, which GitHub Pages can't set (the issue's second risk). #136 mixes
 in an AudioWorklet without them, in a second wasm (see Sound).
+
+
+## The site leaves the engine (#1813)
+
+**Why.** Every game carries Flint as a git subtree, so every byte of this
+repo is in every game (ADR 0122). A richer front page for play.chaps.dev
+(chaps.dev's look, films, more than a list) would have put a website in
+Float, FlintKart and the rest. And `crates/flint-player/index.html` is
+what any `flint export web` ships, so a curated front page there would
+have been every exporter's.
+
+**What moved.** `tools/play-site/games.toml` and `build.py` went to
+chrischaps/play.chaps.dev, with the Pages deploy and the custom domain.
+`games.toml` gained `[flint] ref`, a Flint commit pinned the way each game
+is, so an engine push can't change the site either. Its front page (Astro,
+chaps.dev's palette) is at `/`, and the exported player is at `play/`.
+
+**What stayed.** The player, its doorway, and `flint export web`. Also Sun
+Prints (`tools/play-site/sunprint/`), which the site packs as a `path`
+game from its Flint checkout, and `play.yml`, now a trial that builds the
+player and exports Sun Prints at every engine commit. That keeps the
+browser path tested between pin moves. The site's own weekly run builds
+every game against Flint `main` without deploying.
+
+**`--home`.** For the player at `play/` to hand over to a front page, `flint
+export web --home <url>` writes `home` into `games.json`. With several games
+listed and none named, the doorway goes there instead of drawing its own
+list, and `quit_game()` goes back there. An `?embed=1` iframe keeps the
+player's own list. Only a path or an http(s) URL is allowed, since the page
+navigates to it. The old addresses (`/?game=float`, and chaps.dev's
+`/?game=<id>&embed=1` iframes) are the front page's to forward: its first
+script sends any `game`, `bundle`, `scene` or `embed` query on to `play/`.
+
+## flint export web (#106)
+
+`flint export web <game> [--out dir]` runs the site's steps for any one
+game: it copies the player (or builds it with trunk from the CLI's own
+tree, so packer and player agree on `bundle::FORMAT_VERSION`), packs
+`games/<id>/` with the game's `bundle.toml`, and merges the game's entry
+into `games.json`. Several exports into one folder make one site, which is
+what `build.py` now does for play.chaps.dev. A folder of one game plays it
+at its bare address, and `?scene=` picks another scene from its bundle.
+`bundle.toml` gained `[web]` (the `games.json` keys) and `[mount]` (a
+folder outside the game packed inside it); a game with no `engine/schemas`
+packs the engine's. Book: guides/publishing-to-the-web.md.
+
+**Checked locally** (2026-11-09, Windows 11, Chrome 156 headed over CDP,
+`python -m http.server`):
+
+| Run | Result |
+|---|---|
+| `flint export web` of the examples, no `--player` | trunk built the player in 5 m 54 s (cold `web-release`); `demo.flintpack` 228 files 106.12 MB, `demo.audio.flintpack` 14 files 1.84 MB |
+| `/` | the address became `/?game=demo`; the gate read "Flint demos"; the tavern loaded (49 entities), its scripts started, the late audio bundle arrived |
+| `/?scene=pencil_sketch.scene.toml` | `&game=demo` added; Pencil Sketch (11 entities) drawn from the same bundle |
+| `build.py` (Float `3e0b75f`, FlintKart `bd910be`) through export | float 16.03 MB in 3 bundles, kart 91.88 MB in 2 plus its film and poster; `games.json` holds the keys and values the old script wrote |
+
+The demo bundle was large because the tavern's `wooden_bench.glb` (31 MB) and
+`wood_planks.png` (27 MB) were; #759 capped both at 2048 texels a side
+(3.6 MB and a 1.9 MB `wood_planks.jpg`). The packer doesn't drop files no
+scene reads.
+
+**One scene of a project** (#1803): `flint export web <x.scene.toml>` packs
+that scene and what it reaches from its project's root (`flint bundle
+<scene>`, #382), so a repo of many demos ships each on its own; the id is
+the scene's stem, the title its `[scene] name`, and the root `bundle.toml`'s
+`name` and `[web]` are left to the whole project. `games.toml`'s `scene`
+key is that path in a repo, and `build.py` exports `<repo>/<scene>`.
+flint-demos is listed that way, six cards from one pin. Checked (2026-11-28,
+build.py `--only` the six from flint-demos `1e7a176`): Plaintext 1.44 MB,
+Kindling 1.32, Understudy 11.91, Relief 7.47, the Luminarium 10.92,
+Murmuration 0.42, each with its poster, and each plays in `flint-player
+--bundle` from its pack alone. Two gaps it found: a terrain spec's layer
+textures were never packed (#1802, `check/references.rs` now reads
+`.terrain.toml`), and a scene path a script builds at run time is out of
+the packer's sight, so a game writes such paths out whole.
 
 ## Flint Kart (#104)
 
@@ -503,26 +603,55 @@ the page's `#perf` panel):
   `requestAnimationFrame` loop of the page's own, timed by rAF's
   timestamps. Timing the player's callbacks instead showed jitter that no
   one sees (p99 23 ms where rAF said 16.8).
+- **mean** (#1318): the window's span over its frames, which doesn't snap to
+  refreshes, marked `GPU-bound` with its inputs when the page is unpaced
+  (`fps=native`), the player's work is under half the frame and the frames
+  miss the refresh (read from the same rAF intervals,
+  `frame_rate::estimate_refresh`). Then it is the GPU's ms a frame, the
+  number #568 counted submissions for: Float with Kuwahara at 3840x2160 in
+  Chrome read p50 33.4 and mean 38.4 against timestamps of 38.2 to 39.1
+  (`tools/web-perf/README.md`, "GPU-bound pages").
 - **worst**: the longest gap between the player's frames, and how much of
   it was the player's own work. A long frame with little work in it is the
   browser's, not ours.
-- canvas pixels and DPR, the adapter as the browser names it (wgpu 23's
-  WebGPU backend leaves `AdapterInfo` empty, so the page asks
-  `navigator.gpu` itself), draw calls and triangles, and late audio buffers
-  (`AudioEngine::buffer_stats`).
+- canvas pixels and DPR, the adapter as the browser names it (wgpu's
+  WebGPU backend fills only `AdapterInfo::name`, and wgpu 30 takes that from
+  the browser's `GPUAdapterInfo.description`, which Chrome 157 and Firefox
+  159 leave empty: #949 found the player's log line still says
+  `GPU adapter:  (Other, BrowserWebGpu)` in both. So the page asks
+  `navigator.gpu` itself), draw calls and triangles, late audio buffers and
+  the mean time to mix one (`AudioEngine::buffer_stats`).
+- **voices**: the sounds and spatial tracks kira holds, and how many of
+  each it really mixes; the rest are paused because nobody can hear them
+  (`AudioSystem::mix_counts`, #138). One-shots skipped out of earshot and
+  stolen over the per-sound cap are counted beneath.
 - **cpu ms**, mean and max per phase of the frame: input, scripts,
   physics, script ui, anim/fx, sync (procgen, renderer sync, late audio),
   render (draw lists, encoding, submission), hud, present.
-- **scripts**: the four with the worst single frame, by file, and the
-  script system's own steps in brackets (`[hot reload]`, `[load, on_init]`,
-  `[events]`); `ScriptSystem::set_update_timing`.
+- **scripts**: the four callbacks with the worst single frame, by file
+  and callback (`hud.rhai:on_draw_ui`, #703), and the script system's own
+  steps in brackets, less the callbacks they ran (`[hot reload]`,
+  `[load]`); `ScriptSystem::set_timing` / `take_times`.
 - **gpu ms** per pass from `timestamp-query` (ADR 0108), where the adapter
   has it. The post chain is now a scope per effect (`SSAO`, `Bloom`,
   `Volumetric`, `Kuwahara`), not one `Post-process`. Without timestamps the
   panel says so and the CPU phases are all it has. `?perf=cpu` leaves GPU
   timing off; on Chrome it made no difference to the frame times.
+- **webgpu**: the calls the mean frame made into WebGPU, which on the web
+  each cross from wasm into JS: submits, render passes, bind groups,
+  `writeBuffer`s and the bytes they carried, and buffers made (#139). With
+  `?perf` the page wraps `GPUQueue.submit`/`writeBuffer`,
+  `GPUDevice.createBindGroup`/`createBuffer` and
+  `GPUCommandEncoder.beginRenderPass` before the wasm loads and keeps
+  running totals in `window.flintGpuCalls`; each readout divides what moved
+  by the frames since the last.
 
-**Copy line** puts the whole readout on one line for an issue:
+**Copy line** puts the whole readout on one line for an issue. The panel
+lies over the canvas's top right, where a game puts its menu button, so
+Copy is the only part of it that takes a pointer (#660): every other click
+and touch goes through to the game. On a small screen the readout is cut at
+36 % of the height rather than scrolled, since a scroller would take the
+game's touches; Copy still takes all of it.
 
 ```
 flint perf · float · t=34s | Chrome 156 · nvidia lovelace | 1280x720 DPR 1 | frame p50 16.7 p99 16.8 max 16.8 ms (600 frames/10s) | cpu 9.07 ms: … | gpu 2.71 ms: Shadows 1.40, Scene 0.29, SSAO 0.69, Bloom 0.30, … | 71 draws 50.4K tris | audio 0/948 late
@@ -574,6 +703,59 @@ skinned draws were rebuilt every frame, and sync is now ~0.3 ms.
 80 ms every few seconds, once 1.5 s, and the readout named `[hot reload]`,
 the check of each script's modified time every frame. Windows file stats
 stall now and then. The web has no disk to check, so it never pays it.
+
+## A cheaper mix (#138)
+
+On the Pixel 8 Pro, kira mixed Float for 15 to 17 ms of every 46 ms
+buffer, on the main thread. `?perf=1` now counts what it mixes: a
+`voices` line with the sounds and spatial tracks kira holds, how many it
+really mixes, and the one-shots it skipped or stole; the `audio` line
+gains the mean time to mix one buffer.
+
+**Where the time goes.** `packages/audio/crates/flint-audio/examples/mix_bench.rs` builds Float's mixer on
+kira's mock backend and times one 2048-frame buffer natively. Pausing the
+six loops Float keeps at volume 0 (four songs, rain, storm) saved only
+7%: a paused-or-not plain voice costs about 0.013 ms. A kira **spatial
+track** costs about 0.18 ms, 14 times as much, because it works out the
+falloff and each ear's share for every sample, with a `powf` and a
+quaternion per frame. Float's five wash and foam loops were 80% of its mix.
+
+**What changed** (all in `flint-audio`):
+
+- Placed sounds are plain voices, panned. `pan.rs` works out the gains
+  kira's spatial track would (its `-60·r^rolloff` dB falloff, each ear's
+  `0.25 + 0.75·(cos + 1)/2` with the ears turned π/8 forward) once a frame,
+  and hands them to the voice as a volume and a constant-power pan
+  (`AudioSync::pan_sources`, `AudioEngine::pan_oneshots`), tweened over a
+  frame. A test renders both through kira and matches them to 1e-4 at five
+  places around the listener. A stereo file keeps its stereo instead of
+  being folded to mono; Float's are all mono.
+- Loops nobody can hear are paused, and resumed with a 100 ms fade where
+  they stopped: any loop at volume 0, and a placed loop past 1.1x its
+  `max_distance` (back inside 1.05x) (`AudioSync::cull_inaudible`).
+- A placed one-shot out of earshot isn't started, and a fifth one of the
+  same sound fades out its oldest over 50 ms (`MAX_ONESHOTS_PER_SOUND`).
+- `?mix=old` brings the old mix back, to compare by ear or by number.
+- In the browser's worklet (#136) it is the same mix: a panned voice is a
+  `Play` with a pan, steered by `VoicePanning`, and a culled loop gets
+  `VoicePause` / `VoiceResume`. The worklet says nothing back, so a panned
+  one-shot's end is worked out from its length, and the voice count is what
+  the engine holds.
+
+**Natively** (median of 9 runs of 300 buffers, interleaved, RTX 4070
+laptop, Float's loops on a calm day):
+
+| | ms per buffer | loops mixed |
+|---|---|---|
+| old | 1.13 to 1.21 | 13 of 13 |
+| lean | 0.29 to 0.31 (73 to 76% less) | 7 of 13 |
+| lean, the sea still (wash at 0) | 0.11 to 0.14 (88 to 91% less) | 2 of 13 |
+
+**On the phone** the readout showed 4 to 11 voices and 5 to 9 spatial
+tracks over Float's first two and a half minutes (old mix). The phone
+A/B of the lean mix against `?mix=old` is still to run: four sessions
+were profiling the phone at once, and they now share it through
+`C:/Users/chris/dev/.pixel-lock`.
 
 ## Render scale (#122)
 
@@ -635,6 +817,360 @@ same pixels give or take the scene showing through behind it. Float's
 halftone dots are a world-space grid, so they stay where they are; their
 antialiased edges are a scene pixel wide, so they're a little softer.
 
+## Stylize passes (#270)
+
+The ASCII style (#265, per entity since #266, temporal since #277) adds
+two things to a frame: the entity style mask (`Style mask`, a redraw of
+the styled entities' ids after the scene pass) and the glyph style itself
+(`ASCII`, a cell pass and a glyph pass at the display stage). Measured on
+`flint-examples/ascii_entities.scene.toml` (six styled props, meadow, SSAO, bloom),
+RTX 4070 laptop, release build, 1920x1080 output, `flint render
+--gpu-time 240`, best of five processes since other jobs shared the GPU:
+
+| | Style mask | ASCII | together |
+|---|---|---|---|
+| per entity, Vulkan | 0.023 | 0.047 | 0.070 ms |
+| per entity, DX12 | 0.013 | 0.044 | 0.057 ms |
+| full screen over the same props, Vulkan | 0.023 | 0.063 | 0.086 ms |
+| full screen over the same props, DX12 | 0.013 | 0.061 | 0.074 ms |
+| full screen, no styled entities (no mask), Vulkan / DX12 | | 0.044 / 0.042 | |
+| per entity at `--render-scale 0.75`, Vulkan / DX12 | 0.020 / 0.012 | 0.048 / 0.043 | |
+| per entity at `--render-scale 0.5`, Vulkan / DX12 | 0.018 / 0.012 | 0.047 / 0.043 | |
+| full screen at `--pixels-per-point 2` (16 px cells) | | 0.043 / 0.040 | |
+
+Re-measured for #337 after edges (#267) and tone normalisation (#289)
+were on by default and in the demo. Same machine, Vulkan, `--style
+ascii:scope=screen`, best of 3 alternated with main:
+
+| | main (b9aabc3) | #337 |
+|---|---|---|
+| edges on (default), no styled entities | 0.39--0.43 | 0.43 ms |
+| edges on, over the demo's props | 0.518 | 0.447 ms |
+| `--style ascii:edges=0`, no styled entities | 0.049 | 0.048 ms |
+| `--style ascii:edges=0`, over the props (barrel normalised) | 0.150 | 0.094 ms |
+| `--style ascii:edges=0`, over the props, no `normalize` | 0.075 | 0.074 ms |
+
+Most of the gap was the statistics: one fragment a lattice row walked
+320 samples, 180 threads in all, latency-bound. Summed in runs of 20,
+then rows, then each slot, they cost 0.02 ms (half of it the three
+passes' fixed cost) instead of 0.075. Edges-off still runs about 2x the
+plain case: the mask read on every pixel (~0.008 ms) and the styled
+props' own pixels (~0.018 ms for 3% of the frame). That's in the
+follow-up, #507.
+Re-checked after merging main at 980676a (#351): edges off over the
+props 0.193 ms on main against 0.102 ms, pixels identical; the edges-on
+pair was inside the shared GPU's noise that day (0.41--0.48 ms both).
+
+That is under 0.1 ms of a 16.7 ms frame: SSAO (0.9 ms) costs ten times
+as much. The browser, Chrome 156 over CDP on the same machine, read from
+`?perf=1` with the canvas fixed at 1920x1080 device pixels, the bundle
+of that scene and two variants (`ascii_none`, `ascii_full`):
+
+| page | scene | Style mask | ASCII | bind groups a frame | passes |
+|---|---|---|---|---|---|
+| DPR 1, no style | 1920x1080 | | | 2 | 17 |
+| DPR 1, per entity | 1920x1080 | 0.02--0.03 | 0.09--0.12 | 3 | 20 |
+| DPR 1, full screen | 1920x1080 | 0.02--0.03 | 0.12--0.20 | 3 | 20 |
+| DPR 2 (cap 1.5), no style | 1440x810 | | | 0 | 18 |
+| DPR 2, per entity | 1440x810 | 0.02--0.03 | 0.08--0.10 | 0 | 21 |
+| DPR 2, full screen | 1440x810 | 0.02 | 0.11--0.16 | 0 | 21 |
+
+The browser's ASCII is about twice the desktop's, still a tenth of a
+millisecond. Every page held 16.7 ms rAF frames. One DPR 2 full-screen
+window read `Style mask` 0.54--0.76 ms (and Bloom, SSAO up with it) and
+didn't come back on a second load (0.02 ms); it was the GPU's clock or
+another job, not the mask. The style adds three render passes (mask,
+cell, glyph) and two `writeBuffer`s a frame, and at scale 1 one bind
+group a frame: the mask's draw group over the caller's depth view, which
+wgpu 23 can't key (the same reason the base chain makes two there). Under
+a render scale the chain owns its depth and all of them are kept. Since
+#379 the player passed its depth view with an id (a fresh
+`new_depth_id()` whenever the context made the texture again) and those
+groups were kept at scale 1 too (measured below the tables, "Bind groups
+over the caller's depth"). Since #960 (wgpu 30) the renderer keys them on
+the view itself, which compares by identity, so every host's depth view is
+kept, a bare `&TextureView` included, and the id is gone.
+
+**Re-read with `tools/web-perf/run.mjs` (#381, 2026-11-12).** The table
+above is now one command over a `flint export web` folder of the same three
+scenes (`tools/web-perf/README.md`), Chrome 157, same machine, three runs of
+two 10 s windows each:
+
+| page | scene | Style mask | ASCII | bind groups a frame | passes |
+|---|---|---|---|---|---|
+| DPR 1, no style | 1920x1080 | | | 0 | 17 |
+| DPR 1, per entity | 1920x1080 | 0.03--0.04 | 0.34--0.60 | 0 | 26 |
+| DPR 1, full screen | 1920x1080 | 0.02--0.19 | 0.52--1.17 | 0 | 26 |
+| DPR 2 (cap 1.5), no style | 1440x810 | | | 0 | 18 |
+| DPR 2, per entity | 1440x810 | 0.02--0.04 | 0.28--1.00 | 0 | 27 |
+| DPR 2, full screen | 1440x810 | 0.02--0.69 | 0.49--1.23 | 0 | 27 |
+
+The last run had #380's note in the readout, and every page said `under
+vsync at idle clocks` (17--27% busy). A page always presents on the
+browser's frame, and it has no `FLINT_VSYNC=0`, so the browser's pass times
+read high; #270's did too. Compare a pass with a control page in the same
+run (here `ascii_none`), not with the desktop's figures.
+
+The scene sizes and the no-style pages' passes match. What moved is the
+style itself: it adds nine passes a frame where it added three, since edges
+(#267) and tone normalisation (#289) came on by default after #270 (the
+desktop's own 0.43 ms with edges, above), and #379's kept bind groups make
+it 0 a frame at scale 1 too. The runs disagree by up to 2x on the ASCII pass, with no-style
+pages steady, so the GPU was shared; take the minimum of several runs. The
+driver asks for the DPR with `--force-device-scale-factor`, one Chrome per
+DPR: CDP's `Emulation.setDeviceMetricsOverride` changes `devicePixelRatio`,
+but the canvas kept the display's 1.5 (2880x1620 at "DPR 1"), since winit
+sizes it from a ResizeObserver's device-pixel box. `?begin=auto` lifts the
+gate, so the screenshots need no hiding.
+
+**Bind groups over the caller's depth (#565, 2026-11-18).** #379's reading in
+the browser, at render scale 1 (`&scale=1`, scene 1920x1080 on a 1920x1080
+canvas at DPR 1). The player was main's Play site build at 7f835647; the
+ASCII bundle is `tools/phone-perf/ascii_variants.py`'s three scenes, and
+Float's is the one that site serves (Float@8595f72e). The readout rounds a
+frame's count to one decimal, so `run.mjs` now also keeps the page's running
+totals (`window.flintGpuCalls`) at each read and prints the difference
+between the first read and the last (`between` in the page's JSON). Three
+reads, 20 s apart end to end, Chrome 157:
+
+| page | frames between reads | `createBindGroup` | `createBuffer` | passes a frame |
+|---|---|---|---|---|
+| `ascii_none` | 1201 | 0 | 0 | 17 |
+| `ascii_entities` | 1201 | 0 | 0 | 30 |
+| `ascii_full` | 1201 | 0 | 0 | 30 |
+| Float, `scenes/float.scene.toml` | 1202 | 0 | 0 | 16--19 |
+
+None at all, where #270's table above read 3 a frame on the styled pages and
+2 on the plain one. Every group a page makes is made in its first 25 s
+(the totals at the first read: 103 on `ascii_entities`, 563 on Float), and
+none after. The styled pages draw 30 passes a frame here, against #381's 26:
+the style's passes have changed since, which this reading doesn't look into.
+
+**Cells are output pixels.** ASCII runs at the display stage, after the
+upscale, so a render scale or the web's DPR cap changes only the scene
+under the glyphs, never the grid: 8 pt cells are 16 device pixels at DPR
+2 whether the scene draws at 1, 0.75 or 0.5. Its cost follows the output
+size, not the scene's (0.047 ms at every scale above), and the mask, at
+the scene's size, gets cheaper with it. A scale step under `auto` used
+to rebuild every style target and drop ASCII's per-cell history with
+them, a frame of shimmer each step; now `resize_postprocess` keeps the
+style targets when only the scale moved (the surface is the same size,
+so the display-stage ones are too), and HDR-stage ones are remade at the
+new size on next use (`a_render_scale_step_keeps_the_style_targets`).
+
+**Per-entity styles draw only near their entities (#385).** Since edges
+(#267) became the default, a per-entity ASCII's cost was its edge pass
+over every pixel, styled or not. Its passes, and pencil's, are now
+scissored to the styled entities' projected bounds (book: Stylize Passes,
+"Drawn only where the entities are"), with the frame byte-identical.
+Desktop, 1920x1080, RTX 4070 laptop, best of five alternating runs:
+
+| scene | style | before | after |
+|---|---|---|---|
+| `stylize_props` (barrel, Y Bot in ASCII; cask, crate in pencil) | ASCII | 0.419 | 0.223 ms |
+| | Pencil | 0.072 | 0.048 ms |
+| `ascii_entities` (six props) | ASCII | 0.450 | 0.166 ms |
+| `stylize_props --style ascii` (whole frame, control) | ASCII | 0.484 | 0.440 ms |
+
+The control isn't scissored and moved within this machine's run-to-run
+spread. The saving scales with the share of the screen the props leave
+untouched, which is what a phone pays for.
+
+**In the browser (#538).** Measured with `tools/web-perf/run.mjs` on a
+`flint export web` folder of #270's ASCII variants plus
+`flint-examples/watercolor.scene.toml` (watercolor is scissored since #538 too),
+each page twice: as written, and with the page's `?scissor=0`, which draws
+the full passes as `FLINT_STYLE_SCISSOR=0` does natively. Chrome 157, RTX
+4070 laptop, 1920x1080 device pixels, two 10 s windows a page, three runs
+(two at DPR 1, one at DPR 2) on 2026-11-17, the player built from the
+#538 branch:
+
+| page | canvas / scene | pass | scissored | `scissor=0` |
+|---|---|---|---|---|
+| DPR 1, `ascii_entities` | 1920x1080 / 1920x1080 | ASCII | 0.83--0.89 | 1.52--1.60 ms |
+| | | Style edges | 0.24--0.26 | 0.50--0.54 ms |
+| DPR 1, `watercolor` | 1920x1080 / 1920x1080 | Watercolor | 0.61--0.67 | 1.07--1.22 ms |
+| DPR 2 (cap 1.5), `ascii_entities` | 1920x1080 / 1440x810 | ASCII | 1.34 | 1.56--1.61 ms |
+| | | Style edges | 0.26 | 0.36--0.37 ms |
+| DPR 2, `watercolor` | 1920x1080 / 1440x810 | Watercolor | 0.76--0.79 | 1.44--1.53 ms |
+
+Every page said `under vsync at idle clocks` (39--46% busy), so the
+times read about four times the desktop's (`flint render --gpu-time`:
+watercolor 0.110 against 0.236 ms, ASCII 0.17 against 0.45). Compare the
+two columns, taken minutes apart in one Chrome, rather than either with
+the desktop. One more read is left out of the table: the first DPR 1
+`watercolor+scissor=0` window caught the GPU at 12% busy and read every
+pass lower (Watercolor 0.29, SSAO 1.00, against 3.3 on its next window).
+The control page (`ascii_none`) and the passes nothing scissors (Style
+mask 0.13--0.16, Bloom, Composite) are the same in both columns.
+
+- **The browser saves what the desktop does, in proportion.** ASCII at
+  DPR 1 is 45% cheaper scissored (desktop 63%), watercolor 45% (desktop
+  53%), and the shared edge pass, which reads only inside the per-entity
+  readers' rect (#743), half.
+- **DPR 2 saves less on ASCII**: its glyph rect is grown by two of the
+  largest cell, and 8 pt cells are 16 device pixels there, so the rect
+  holds more of the frame around the six props (15% off). Watercolor's
+  reach is a few points, and it still halves.
+- **The scissor adds a render pass on ASCII** (30 passes a frame against
+  29) and no bind group or buffer write; watercolor's count is the same
+  (22).
+
+The phone (#378's Pixel) is still unmeasured: it needs the pixel lock and
+Chris's phone. Mali's timestamps read 0.00 after `Scene` there, so it is a
+frame-time comparison, unpaced (`?fps=native`), against `?scissor=0`.
+
+**DX12.** The ASCII and mask passes read every texture with
+`textureLoad` and bind no sampler of their own (the chain's one linear
+sampler is in the input group bound once a pass), so they add nothing to
+the 2048-slot sampler heap. `flint-player` on `WGPU_BACKEND=dx12` played
+the per-entity scene 23 s at 1080p, and the full-screen one under
+`--render-scale auto`, with no errors. Under Fifo the player's GPU
+timings read 2--4x high (ASCII 0.29--0.37 ms, SSAO 4.4 ms) because the
+GPU clocks down at 60 fps; `FLINT_VSYNC=0` gave ASCII 0.06--0.07 ms and
+the mask 0.01 ms. Compare passes with vsync off, or with `flint render
+--gpu-time`.
+
+### On a phone (#378)
+
+**ASCII halves the phone's frame rate.** Pixel 8 Pro (Tensor G3,
+Mali-G715, Chrome 157), DPR 2.25, a 1008x2005--2257 canvas with the
+scene at the web's 0.67 cap (672x1496), the same bundle and variants as
+above plus each with `edges = 1` (#267), played through `adb reverse`
+under the pixel lock. `?perf=1&fps=native`, so frames aren't paced and
+show what each costs; read 25--30 s after Begin, three 10 s windows a
+scene, the five scenes there and back (2026-11-08, `tools/phone-perf/`):
+
+| scene | p50 | p90 | frames / 10 s | passes |
+|---|---|---|---|---|
+| no style | 8.4 ms | 16.8 | 641--653 | 18 |
+| per entity | 25.0 | 67--117 | 249--299 | 26 |
+| full screen | 25.0--33.2 | 67--117 | 248--295 | 26 |
+| per entity, edges | 24.9--33.3 | 100--125 | 224--291 | 26 |
+| full screen, edges | 25.0 | 67--125 | 233--308 | 26 |
+| no style, at the end of the run (thermal status 1, skin 43 °C) | 16.6 | 17--33 | 542--611 | 18 |
+
+A second run bisected it on the no-style scene with `?style=`
+(thermal status 1, skin 39--43 °C, so 60 Hz is its ceiling):
+
+| added | p50 | p90 | frames / 10 s |
+|---|---|---|---|
+| nothing | 16.6 ms | 17--25 | 580--632 |
+| `invert` | 16.7 | 16.7 | 599 |
+| `palette` | 16.7 | 16.8 | 579--597 |
+| `ascii`, full screen, no styled entities (no mask) | 25.0 | 100 | 289--299 |
+| `ascii:cell=16` | 16.7--25.0 | 108 | 293 |
+
+- **It is ASCII's own passes**, not the mask (it costs the same with
+  nothing styled) and not the display stage (invert and palette hold
+  60). Four times the cell area barely helps, so it doesn't follow the
+  cell count, and a p90 near 100 ms says about one frame in ten stalls
+  rather than every frame paying the same. Edges seemed to add little on
+  top, but every row had them: `edges` defaults to 1 (#568, below).
+- **The CPU isn't it:** 2.3 ms a frame without, 3.6--5.7 with. No bind
+  groups a frame at the 0.67 cap, as on the desktop under a scale.
+- **The pass timings can't say which.** Chrome exposes
+  `timestamp-query` on the phone, but Mali reads 0.00 for every pass
+  after `Scene` (SSAO, Bloom, Composite and ASCII alike), so `?perf=1`'s
+  GPU list is only good for Grass, Shadows (0.7--2.3 ms) and Scene
+  (0.6--0.8 ms) here. Compare frame times against a control, unpaced.
+- Paced (the phone's default `fps=auto`), the per-entity scene holds 30
+  fps, one refresh in four at 120 Hz, with p99 117 ms.
+
+### The pass: the shared edges (#568)
+
+**Three quarters of ASCII's cost on the phone is the shared edge pass**,
+`edges.wgsl`'s `fs_main` (#743), which ASCII draws while `edges > 0`.
+`edges` defaults to 1, so every ASCII row above had it: the "edges" rows
+only set it again (`ascii_variants.py` writes `edges = 1.0`, the
+default), which is why edges seemed to "add little on top". The
+suspects above (the cell history, the glyph pass) are about 1 ms
+together.
+
+**How it was found.** A frame time snaps to whole refreshes, so a pass
+that costs 2 ms reads as nothing or as half the frame rate depending on
+where the frame sat. With the scene at `?scale=1` every page here is
+GPU-bound (the no-style control is about 29 ms), unpaced
+(`fps=native`), and 10 000 / frames in 10 s is the GPU's milliseconds a
+frame. `tools/phone-perf/submits.mjs` counts the player's submissions in
+the page; each round plays every page once, five or six rounds
+alternated. To cut one pass, a copy of the site serves main's wasm with
+that shader's WGSL swapped for text of the same length that returns
+early behind a runtime test, so the pipeline and its registers stay and
+the work goes. Pixel 8 Pro, Chrome 157, canvas 1008x2005, main at
+6194270 (the Play site's build), the no-style ASCII scene,
+2026-11-18, thermal status 1--2 and skin 39--43 °C throughout (on USB,
+not charging):
+
+| page, `?scale=1` | ms a frame (median of 5) | over that round's control |
+|---|---|---|
+| no style | 30.3 | |
+| `?style=ascii` | 34.9 | +4.3 |
+| the same, `edges.wgsl`'s full path skipped (its 25 loads and flat test kept) | 33.2 | +2.8 |
+| the same, `edges.wgsl` returning at once | 31.5 | +1.1 |
+
+An earlier run (two rounds) put `?style=ascii:edges=0` at +1.0,
+`invert` at +0.4 and `palette` at +1--3 over the control. Stubbing the
+edge cell pass, or the thin and corner passes, saved nothing beyond the
+noise (three rounds).
+
+- **The pass is about 3.1 ms at `scale=1`**, where the depth is the
+  canvas's 2.0 M pixels. At the web's 0.67 cap it draws half as many,
+  so about 1.5 ms. The rest of ASCII (cells, glyphs, the edge cell,
+  thin and corner passes, the history copies) is about 1 ms. Pencil
+  reads the same pass with its creases; contour reads `fs_steps`, which
+  wasn't measured here.
+- **Half of it is the 25 loads and the flat test every pixel makes**
+  (1.6 ms), and half the full path (1.5 ms), which only 11% of the
+  pixels take in this scene: the grass band, the figure and the props'
+  outlines. (Counted on the desktop: the same scene at 1008x2005 through
+  `edges_view`, with a copy of `edges.wgsl` that marks each patch that
+  isn't flat.) On the RTX 4070 the whole pass is 0.09 ms at 1080p.
+
+**Two fixes that didn't work**, each against main in the same run:
+
+| change to `edges.wgsl` | ASCII over control | pixels |
+|---|---|---|
+| main | +3.78 ms (median of 6) | |
+| nine `textureGather`s for the 25 loads (four for `fs_steps`' nine) | +3.65 (median of 6) | all 123 stylize goldens byte-identical |
+| no `pos` or `rel` arrays: each position and distance recomputed from the depths | about 2 ms slower than main (3 rounds) | 19 goldens drift, inside tolerance (8 glyph pixels in ASCII's, 1--3 levels in pencil's) |
+| that, and no depth array (each depth read again) | about 12 ms slower (3 rounds) | |
+
+So the pass isn't bound by texture fetches (the gathers cut them 2.8x
+and saved nothing), and recomputing what the arrays hold costs more than
+the registers it frees. On the desktop the gathers cost 5 µs (the pass's
+minimum 0.087 to 0.092 ms), so they were left out.
+
+**What it costs, and the lever today.** On a phone whose scene is near
+the 60 Hz budget, the edge pass's 1.5 ms at the 0.67 cap is what pushes
+ASCII's frame past a refresh: a frame that misses one waits for the
+next, so 60 becomes 40 or 30. In a round at the web's defaults
+(`?perf=1&fps=native`, thermal 1) the no-style control drew 557--633
+frames in 10 s, `invert` 449--450, `ascii` 363--420 and
+`ascii:edges=0` 409--542. That day `invert` fell short of the control as
+well, unlike #378's run, so the phone's ceiling was the scene, not the
+style. Without edges ASCII drew as many frames as `invert`; with them
+7--19% fewer (2--5 ms a frame, inside one 120 Hz refresh of it but not
+of the control). `edges = 0` in a scene's
+`[post_process.styles.ascii]` (or `?style=ascii:edges=0`) is the lever,
+at the price of the line glyphs. A cheaper edge detector for phones
+(half resolution, the steps alone, or the flat test as its own small
+pass in front of the heavy one) is the follow-up.
+
+**Without the wasm patch (#1317).** The page now takes
+`?skip_pass=Style%20edges`, which leaves out the shared edge pass's
+work. Its readers still get the edge target, empty from the first frame,
+as the "returning at once" stub above left it. It also takes
+`?repeat_pass=<label>:<N>`, which draws a part N times. Both are keyed by
+the GPU rows' labels, so a site copy with a patched shader is needed only
+to cut part of a pass, as the "full path skipped" row did. The book's
+Profiling guide, "Costing a part without timestamps", says how. Checked
+in desktop Chrome 157 (RTX 4070, `tools/web-perf/run.mjs`, the ASCII
+edges fixture, 1920x1080, 2026-11-20) on the branch's Play-site build:
+the page recorded 27 render passes a frame, 26 with the skip (and no
+`Style edges` row), and 30 with `repeat_pass=Style%20edges:4`. The edge
+lines left the picture. The Pixel's figure is still to be taken.
+
 ## Touch (#132)
 
 A phone gets past Begin, and its fingers arrive as the engine's touches.
@@ -693,7 +1229,7 @@ release the cursor (`touch_overlay.rs`). On an iPad that release threw
 the game stopped: frozen on its last frame, with the page around it still
 answering. Chrome and Android have the API, so no Pixel or desktop run saw
 it. The wasm clippy check now denies `winit::window::Window::set_cursor_grab`
-(`scripts/wasm-clippy/clippy.toml`). `tools/web-touch/ipad.mjs` replays the
+(`scripts/wasm-clippy/wasm-only.toml`). `tools/web-touch/ipad.mjs` replays the
 iPad in desktop Chrome over CDP: touch emulation, a 1180x820 DPR 2 viewport,
 an iPadOS Chrome user agent, and optionally WebKit's missing APIs deleted
 (`coalesced`, `dpbox`, `lock`). It taps, drags and calls the game FROZEN or
@@ -734,7 +1270,7 @@ yet: that is #133.
 Firefox 159 on Windows drew Float at p50 83.3 ms, five refreshes, with a
 stall of 1 to 3 s every few seconds and half the audio buffers late.
 There were two causes, one on top of the other, and neither was Firefox's
-presentation: the sky-only shim page held 16.7 ms in the same browser
+presentation: the sky-only shim page (retired by #752) held 16.7 ms in the same browser
 (99% of 5,373 frames).
 
 All of these runs are headed Firefox 159 over WebDriver BiDi, Float's
@@ -796,6 +1332,26 @@ because its steps share one uniform buffer (`PostProcessPipeline::run_bloom`);
 it makes 24 of the 36 bind groups left. Firefox no longer shows the cost,
 but it's the next to go. Safari wasn't run.
 
+**Half rate at the start (#962).** Firefox on hardware vsync runs every page
+at 33 to 38 fps for its first 15 to 18 s, then at 60. A page with no Flint
+at all does the same, and wgpu 23, wgpu 30 and main measured alike. That
+was #949's "Sun Prints hitches to 33 ms". `layout.frame_rate=60` removes
+it, so compare builds with `run.mjs --prefs layout.frame_rate=60`; the
+numbers are in `tools/web-perf/README.md`.
+
+**The first frames' freeze (#1349).** The browser builds a scene's
+pipelines as its first frames draw, in its GPU process, and the page gets no
+frame until they're built: 2.3 to 2.8 s for Sun Prints in Firefox, 1.1 to
+2.6 s in Chrome, every run. In Firefox the compositor waits on that WebGPU
+work (no `DidComposite` comes back). It used
+to land just after Begin, because the gate opened before the player had a
+device. The gate now opens once `on_submitted_work_done` after the third
+present resolves (`web_startup::when_first_frames_shown`), so the wait is
+the page's loading and play starts smooth. A pipeline made later, in play,
+probably stops the page the same way; make it ahead (styles' `prepare_look`
+and `preload_looks`). How it was found, and the numbers:
+`tools/web-perf/README.md`.
+
 ## Full screen (#135)
 
 On a phone the address bar and toolbars take a large slice of the screen,
@@ -814,9 +1370,14 @@ asks the browser for the whole screen, and where the browser can't give it
   locked, since a locked pointer can't click it. If Escape has freed a
   pointer the game wants (the "click to look around" hint is showing), the
   same click takes the lock back first.
-- **On a touch screen**, once full screen is granted, the page asks
-  `screen.orientation.lock("landscape")`. Chrome on Android honours it in
-  full screen; elsewhere the refusal is ignored.
+- **No orientation lock, unless the game asks** (Float#1; until then a
+  touch screen asked `screen.orientation.lock("landscape")` once full
+  screen was granted, and the gate said "best held sideways" in portrait).
+  Full screen keeps the way the phone is held and turns with it. The
+  canvas is `100vw` by `100dvh`, so a turn resizes it; winit's
+  `ResizeObserver` sends `Resized` and the surface and the camera's aspect
+  follow, with no reload. A game can ask to be played sideways, per game
+  in `games.toml` (FlintKart#27, below); SET + DRIFT doesn't.
 - **Where there is no Fullscreen API.** `document.fullscreenEnabled` is
   false on iPhone Safari, and in an iframe without `allowfullscreen`. In
   both cases the button and the switch stay hidden. On iPhone Safari
@@ -864,6 +1425,53 @@ phone was tried: Chrome on Android, iPhone Safari and the installed
 home-screen page are still to be checked on devices. These runs predate
 #132, which since stopped a touch page asking for the pointer lock and
 shrank the perf readout on a phone.
+
+## Played sideways, per game (FlintKart#27)
+
+SET + DRIFT turns freely with the phone (Float#1), but Flint Kart's touch
+layout (a stick for the left thumb, DRIFT and ITEM for the right) wants the
+long side across. So the lock comes back only for a game that asks for it,
+with `orientation = "landscape"` in `tools/play-site/games.toml`. `build.py`
+checks the value and carries it into `games.json`. Unset, nothing changes.
+
+On a `(pointer: coarse)` device, the doorway marks `<html data-landscape>`
+for such a game, and then:
+
+- **Where the browser can lock** (Chrome on Android, in full screen only),
+  Begin's full screen is followed by `screen.orientation.lock("landscape")`.
+  Leaving full screen calls `unlock()`; the browser drops the lock then
+  anyway.
+- **Where it can't, or it was refused** (iPhone Safari has neither the
+  Fullscreen API nor the lock; the switch was off; an embed without
+  `allowfullscreen`): once Begin has lifted the gate, a portrait viewport
+  (`(orientation: portrait)`) brings up `#turn`, "Turn your phone
+  sideways", and sets `<html data-hold>`. The prompt waits 0.45 s before it
+  fades in, so a lock that is granted turns the phone without a flash.
+- **The hold** is the engine's, not the game's (`web_pacing.rs`): while
+  `data-hold` is on `<html>`, `web_frame_begin` runs no frame, so game
+  time, physics, scripts and particles stop where they are. The mix fades
+  out over 0.12 s (`AudioEngine::set_held`, which keeps the volumes the
+  game asks for meanwhile and returns to them over 0.25 s). When the
+  attribute goes, `GameClock::resync` drops the held gap, so the first
+  frame back steps nothing rather than `MAX_DELTA`. No game script changes.
+- **The gate** says it: Kart's `touch` line starts "held sideways".
+
+Desktop never sees any of it: the mark needs a coarse pointer, whatever the
+window's shape.
+
+| Run (emulated in headed Chrome, touch on) | Seen |
+|---|---|
+| `?game=kart`, Pixel shape (412x915, DPR 2.625), Begin in portrait | one lock call, `["landscape"]` (headless emulation refuses it: "not available on this device"); full screen on; `data-hold` and the prompt on; two captures of the canvas under the prompt 1.5 s apart identical |
+| then turned to landscape | prompt gone, hold off, canvas 1373x618 and moving; `[hold] the page let go of the game` logged |
+| the same with the lock made to succeed, then `exitFullscreen` | one `unlock()` call |
+| `?game=kart`, iPhone shape (393x852, DPR 3), no Fullscreen API, no lock | gate shows the "held sideways" line and Add to Home Screen; Begin brings up the prompt and holds; landscape lets go and the canvas moves; upright again holds again, and lets go again, with no reload |
+| `?game=float`, both shapes | no `data-landscape`, no lock call, no prompt, upright or sideways |
+| `?game=kart`, desktop, a 600x1000 window and a 1400x800 one | no `data-landscape`, no lock, no prompt |
+
+**Not done here.** No real phone was tried: Chrome on Android (does the
+lock turn it, and does the prompt stay away), iPhone Safari and the
+installed home-screen page are still to be checked by hand. The hold was
+seen on Kart's title screen, not mid-race.
 
 ## Frame rate on phones (#140)
 
@@ -979,8 +1587,8 @@ short touch screen the HUD drops its standings board for DRIFT and ITEM
 **The page** at 390 px wide: no horizontal scroll, every target 44 px or
 more on a coarse pointer (Begin was 43, 39 in the embed), hovers only where
 there is hover (a tapped card no longer stays lifted), the chooser's cards
-carry each game's `touch` line, and the gate says "best held sideways" in
-portrait. Once playing on a touch screen, the bottom corners are the
+carry each game's `touch` line, and the gate said "best held sideways" in
+portrait (dropped in Float#1: either way up is fine). Once playing on a touch screen, the bottom corners are the
 game's: the wordmark fades from under the stick, and the full-screen
 button (which sat on ▶) hides in full screen and waits at the bottom centre
 out of it.
@@ -1140,22 +1748,23 @@ tickets). Counts are for the runtime crates the player links:
   -i <crate>` finds none of them. Only flint-cli and the viewer use them.
   The remaining `std::process::id` calls in player crates are all in tests.
 
-The shim page (`shims.html`, bin `flint-web-shims`) exercises all of these: the day runs on
-`web_time::Instant`, the left stick scrubs it, `pause_day` (Space or the
-pad's South button) holds it through `InputState`, and R followed by a key
-or pad button rebinds `pause_day` and saves the rebind through `user_files`.
-
-Over its sky sits the Begin gate (#101). Float's sea and one of its songs
-are fetched from its GitHub repo and decoded, and the click opens the sound
-(query parameters are listed at the top of `flint_web_shims.rs`: `?music=`,
-`?buffer=`, `?audio=`, `?begin=auto`, `?stall=`). The corner counts late
-buffers, and the console prints a steadiness line every 10 s.
+A shim page (`shims.html`, bin `flint-web-shims`) exercised these before
+the player ran in the browser: a sky clear whose day ran on
+`web_time::Instant`, scrubbed by the left stick, held by `pause_day`
+through `InputState` and rebound with R through `user_files`, under a Begin
+gate that streamed Float's sea and a song from Float's repo on GitHub. The
+real player (`index.html`, #99) does all of it on real scenes, so #752
+deleted the page: the player has one web binary, and no engine source
+fetches from a game's repo. Its late-buffer counter lives on in `?perf=1`'s
+audio line (`AudioEngine::buffer_stats`), and the console's steadiness line
+every 10 s is flint-audio's. Its `?stall=` and `?buffer=` knobs went with it;
+the page is in the history at `5e29be73` for a rerun of the measurements below.
 
 ## Sound
 
 #101. A browser gives no sound before a user gesture: an `AudioContext`
 made earlier is kept suspended, and Chrome warns about it. So on wasm32
-`AudioEngine::new()` stays silent, and the shim page's **Begin** gate opens the
+`AudioEngine::new()` stays silent, and the page's **Begin** gate opens the
 stream from inside the click handler:
 
 - `AudioEngine::silent()` / `start()`. On the desktop `new()` is `silent()`
@@ -1180,6 +1789,20 @@ stream from inside the click handler:
   mix time and the longest wait between requests. It also logs the
   `AudioContext`'s state changes and device errors. `AudioEngine::buffer_stats()`
   returns the totals, which the page shows in its corner.
+- **Inside the click, not the frame after** (chrischaps/Float#2). The bundle
+  page's Begin only leaves word for the player, which calls `start()` on
+  its next frame. Desktop Chrome counts any earlier gesture and plays a
+  context made then; iOS and iPadOS WebKit (every iPad browser, Chrome
+  too) start one only inside the gesture's own handler, so an iPad stayed
+  silent. `web_page::begin` now calls `flint_audio::worklet::unlock()` from
+  the click: it opens the context, resumes it, starts a one-frame silent
+  buffer and sets `navigator.audioSession.type = "playback"` (so the
+  ringer switch doesn't mute it); the worklet takes that context. Every
+  context Flint plays through is also resumed at the next `touchend`,
+  `pointerup`, `click` or `keydown`: cpal's main-thread context, which
+  can't be opened in the click, starts at the second tap, and a context
+  iOS interrupts comes back at a touch. The worklet's ready timer waits
+  for the context to run.
 
 cpal's WebAudio host renders on the **main thread**: each buffer's
 `onended` mixes the next one, with two in flight. So a frame that holds the
@@ -1237,14 +1860,14 @@ isolated, and GitHub Pages can't send the COOP/COEP headers that takes. So
 the worklet runs **a second wasm** with its own copy of kira, and the main
 thread talks to it by `postMessage`:
 
-- `crates/flint-audio-worklet` is that wasm: kira with no features (no cpal,
+- `packages/audio/crates/flint-audio-worklet` is that wasm: kira with no features (no cpal,
   no decoders), a `Mixer` set up as `AudioEngine` sets kira up on the
   desktop, and a C ABI with **no imports**, so the processor instantiates it
   with `{}` and needs no wasm-bindgen glue (a worklet has no `TextDecoder`
   for it anyway). It is built with the workspace's `worklet` profile
   (opt-level 3: it runs against the audio thread's deadline), by a trunk
-  `pre_build` hook into `target/worklet`, and `index.html` / `shims.html`
-  copy it next to the page.
+  `pre_build` hook into `target/worklet`, and `index.html` copies it next
+  to the page.
 - `flint_audio::remote` is the engine's side. Each call (`play_non_spatial`,
   `create_spatial_track`, `set_position`, `set_bus_volume`, …) becomes a
   `remote::Command`, encoded into one byte batch; the ids are made on the
@@ -1282,8 +1905,12 @@ thread talks to it by `postMessage`:
   error, no `ready` within 4 s), `AudioEngine::poll` notices, starts the old
   main-thread stream, and `AudioSystem` replays its sources. `?mixer=main`
   asks for the main thread outright, for comparisons. A scene with a
-  `music_session` also stays on the main thread: the suite clocks itself on
-  kira's manager (`manager_mut`), which only exists there.
+  `music_session` mixes in the worklet too since #1216 (ADR 0135): the suite
+  plays on `flint_audio::clocked::ClockedMixer`, whose remote side is the
+  `ClockNew`/`StemBusNew`/`StemPlay`/`..At` commands, and its clock's ticks
+  come back in the worklet's reports. Until #1216 it stayed on the main
+  thread. If the worklet fails, the suite starts again on the main-thread
+  mixer (`AudioEngine::mixer_epoch`).
 - The worklet's `AudioContext` asks for `latencyHint: "balanced"` and runs at
   the device's own rate (48 kHz on most phones), so the browser no longer
   resamples kira's 44.1 kHz output.
@@ -1303,7 +1930,7 @@ command protocol to keep in step with the engine's API; it needs no headers,
 no service worker and no second player build.
 
 **Measured** in headless Chrome 156 on this laptop with the shim page
-(`shims.html`, Float's `ocean_loop.ogg` and `music_day.ogg`, built
+(`shims.html`, since retired (#752), Float's `ocean_loop.ogg` and `music_day.ogg`, built
 `web-release`), 60 s each. `?stall=N` holds the main thread N ms every 2 s;
 `?mixer=main` is the old stream:
 
@@ -1362,6 +1989,40 @@ with a 99%-busy main thread beside it. A cheaper mix (#138) helps here
 directly. `?audiostall=N` is the knob for testing the meter, and `?mixer=main`
 is the one for comparisons.
 
+### A hidden page sleeps (#162)
+
+A browser keeps a page the player has left running: another app on
+Android, another tab on a desktop. The worklet mixed on as if someone were
+listening, and the main-thread stream, its thread throttled, stuttered.
+Now `flint_audio::page` listens for `visibilitychange`, `pagehide` and
+`pageshow`. Hidden, it suspends every `AudioContext` Flint plays through
+that is running (`worklet.js` lists them); shown, it resumes those and no
+others, so a context still waiting for its first gesture still waits for it.
+Each worklet is told a sleep is coming, so its meter doesn't count the gap
+as a late buffer, and the main-thread stream's meter forgets its wait
+across one. A suspended context's clock stops, and kira's clocks and the
+rhythm sessions timed against them stop with it.
+
+A hidden page gets no `requestAnimationFrame` (Chrome desktop gave the
+hidden tab 1 callback in 6 s), so no frame runs. `web_frame_begin` skips
+one if a frame comes anyway, and the first frame back calls
+`GameClock::resync`, as the page's hold does. Without that resync it
+would step `MAX_DELTA` (250 ms). The pure decision, `PageSleep`, is
+unit-tested natively.
+
+**Chrome desktop, headed, Float, 10 s after Begin, then 6 s behind another
+tab** (`Target.createTarget` over CDP), then back:
+
+| | main | this change |
+|---|---|---|
+| Worklet buffers mixed while hidden | 135 (5.4 s of sound) | 0 |
+| Context state while hidden | running | suspended within 2 ms of `visibilitychange` |
+| Audio clock across the 6 s | kept running | 10.06 → 10.08 s |
+| Late-buffer lines on return (worklet / main thread) | 0 / 0 | 0 / 0 |
+| Main-thread meter's longest wait after return | n/a, never stopped | 73 ms |
+
+Android was not measured here; the phone check is in the PR.
+
 ## Size
 
 Release profile, wasm-bindgen 0.2.108, binaryen `wasm-opt` version 123 `-Oz`,
@@ -1374,6 +2035,67 @@ gzip -9:
 | Whole engine (size probe, below) | 14.9 MB | 10.7 MB | 4.1 MB |
 | `flint-web` running PlayerApp (#99, measured before the vfs merge; file-reading code was still dead) | | 9.4 MB | 3.5 MB |
 | `flint-web` reading game bundles (#98; every engine read live) | | 14.2 MB | 5.1 MB |
+| `flint-web`, `web-release` (#123, #137), main before #754 (`8e3d930f`) | | 12.33 MB | 4.70 MB |
+| the same after #754, default features | | 12.33 MB | 4.70 MB |
+| after #754, without `music`, `rhythm`, `procgen` and `living` | | 11.23 MB | 4.28 MB |
+| after #754, `--no-default-features` | | 10.92 MB | 4.14 MB |
+| main before #1526 (`63ffb6ec`), default features | | 19.19 MB | 7.30 MB |
+| #1526: egui-wgpu without its WebGL2 backend | | 17.16 MB | 6.56 MB |
+| built for speed ([Speed over size](#speed-over-size)), `wasm-opt -O3` (**what ships**) | | 24.68 MB | **8.46 MB** |
+
+### Packages (#1336)
+
+What leaving the feature packages out saves, measured once by hand on
+2026-11-25 at `8c4501ec` plus #1336's branch (Windows 11, x86_64 MSVC, rustc
+1.99.1, trunk 0.21.14 with its wasm-opt 123 `-Oz`, gzip -9 of the `.wasm`).
+**All** is the default build: every package. **None** leaves out every
+package (living, music, rhythm, procgen, debug-hud) and keeps the devices
+(`audio`, `gamepad`) and `frame-history`. **Standard** keeps the standard
+tier (procgen, debug-hud): what a game listing none of the feature packages
+gets. The desktop builds share one target dir, one after the other; the web
+builds run from `crates/flint-player`, where `index.html` is.
+
+| Build | Command | Size | gzip -9 |
+|---|---|---|---|
+| Release player, all | `cargo build --release -p flint-player --bin flint-player` | 77.04 MB | |
+| Release player, standard | the same `--no-default-features --features audio,gamepad,frame-history,debug-hud,procgen` | 74.26 MB (-3.6%) | |
+| Release player, none | the same `--no-default-features --features audio,gamepad,frame-history` | 70.20 MB (-8.9%) | |
+| Web `.wasm`, all | `trunk build --release --cargo-profile web-release` | 18.25 MB | **6.84 MB** |
+| Web `.wasm`, standard | the same `--no-default-features --features audio,gamepad,frame-history,debug-hud,procgen` | 17.65 MB | 6.60 MB (-3.5%) |
+| Web `.wasm`, none | the same `--no-default-features --features audio,gamepad,frame-history` | 16.62 MB | **6.19 MB** (-9.5%) |
+
+The packages are a tenth of either binary. Leaving them out saves 6.8 MB of
+desktop player and 0.65 MB on the wire. The rest is the kernel, and the
+render features and standard packages that have no switch yet (ADR 0136's
+later phases).
+
+The default web build is now 6.84 MB gzipped, against 4.70 MB at #754 and
+the "4 MB gzip line" above. A second `wasm-opt -Oz` pass over it saves 0.2%,
+so it was optimized. [Where it grew](#where-it-grew-1526) says where the
+growth went, and what #1526 took back.
+
+### A game's list (#1537)
+
+`flint build --web` builds the web player from a project's `[packages]`
+(`flint export web` without `--player` builds the same for the games of
+its folder). Measured on 2026-12-01 at `63ffb6ec` plus #1537's branch, the
+same machine and tools as #1336's table (rustc 1.99.1, trunk 0.21.14 with its
+wasm-opt `-Oz`, gzip -9 of the `.wasm`), each a `flint build --web` in a
+scratch project with that list:
+
+| List | Packages left out of the player | `.wasm` | gzip -9 |
+|---|---|---|---|
+| none (every package): `target/web-player` | none | 19.19 MB | **7.30 MB** |
+| `procgen = false` (Float's and Kandinski's) | procgen, living, music, rhythm, vehicle | 17.73 MB | **6.77 MB** (-0.53 MB, -7.3%) |
+| `procgen = false`, `vehicle = "*"` (Flint Kart's) | procgen, living, music, rhythm | 17.80 MB | **6.80 MB** (-0.50 MB, -6.9%) |
+
+Each took about 5 minutes, warm. One player for the three games is Kart's
+list, since the union keeps `vehicle`, which costs 0.03 MB gzipped. The
+every-package build is 0.46 MB gzipped over #1336's 6.84 MB of a week
+before; what grew is not measured here (#1526 again). Only Flint
+Kart's pin on play.chaps.dev carries a list today, and seven of its ten games
+(Sun Prints and the six flint-demos) list none, so they need every package.
+The site keeps one player for all, and its `games.toml` header says why.
 
 The **size probe** is a throwaway bin, not committed. It builds a
 `PlayerApp` from a `black_box` world and passes opaque bytes to
@@ -1396,7 +2118,145 @@ glue is credited to the first crate in its type arguments):
 | flint_render | 0.35 | | image | 0.15 |
 | rapier3d | 0.29 | | image_webp + tiff | 0.23 |
 
+### Where it grew (#1526)
+
+From #754's 4.70 MB to 7.30 MB gzipped on main, measured on 2026-12-01
+(Windows 11, rustc 1.99.1, trunk 0.21.14 with its wasm-opt 123 `-Oz`, gzip -9
+of the page's `.wasm`; #1336's 6.84 MB was a week earlier). Both ends were
+built with the same rustc: #754's tree (`868d6c84`, extracted with
+`git archive`) still builds to 12.35 MB and 4.70 MB, so the compiler doesn't
+account for any of it; the code does.
+
+| Build | `.wasm` | gzip -9 | Saved (gzip) |
+|---|---|---|---|
+| #754 (`868d6c84`), today's rustc | 12.35 MB | 4.70 MB | |
+| main (`63ffb6ec`) | 19.19 MB | 7.30 MB | |
+| + egui-wgpu with `default-features = false` (no WebGL2 backend) | 17.31 MB | 6.57 MB | **0.73 MB** |
+| + `FlintWorld::in_name_order`'s sort out of line (**what ships**) | 17.16 MB | 6.56 MB | 0.01 MB |
+
+Code bytes by group, then by crate (MB of the code section; data is the data
+section, which has no names). Each function is credited to the first crate
+root in its demangled name that isn't core, alloc or std, so a `Vec<T>` method
+or a sort goes to the crate of its `T`:
+
+| Group | #754 | main | #1526 |
+|---|---|---|---|
+| Flint's crates | 4.32 | 6.98 | 6.77 |
+| other dependencies | 2.93 | 3.25 | 3.17 |
+| rhai | 1.28 | 1.44 | 1.44 |
+| egui and its text | 0.40 | 1.37 | 1.37 |
+| GPU: wgpu, naga | 0.07 | 1.51 | 0.06 |
+| std glue, unnamed | 0.42 | 0.56 | 0.54 |
+| **code** | **9.43** | **15.13** | **13.36** |
+| data | 2.87 | 3.96 | 3.72 |
+
+| Crate | #754 | main | #1526 | | Crate | #754 | main | #1526 |
+|---|---|---|---|---|---|---|---|---|
+| naga | 0 | 0.58 | 0 | | rhai | 1.28 | 1.44 | 1.44 |
+| wgpu | 0.07 | 0.44 | 0.05 | | wgpu_hal | 0 | 0.13 | 0 |
+| flint_core | 0.17 | 0.49 | 0.35 | | flint_procgen | 0.46 | 0.59 | 0.58 |
+| wgpu_core | 0 | 0.30 | 0 | | toml_edit | 0.55 | 0.67 | 0.67 |
+| flint_script | 1.11 | 1.40 | 1.39 | | epaint | 0.08 | 0.20 | 0.20 |
+| flint_render | 1.13 | 1.40 | 1.36 | | winit | 0.43 | 0.31 | 0.30 |
+| flint_terrain | 0 | 0.24 | 0.24 | | flint_particles | 0.08 | 0.19 | 0.19 |
+| flint_living | 0 | 0.24 | 0.24 | | flint_rig | 0 | 0.09 | 0.09 |
+| skrifa | 0 | 0.24 | 0.24 | | flint_animation | 0.05 | 0.13 | 0.13 |
+| flint_physics | 0.02 | 0.23 | 0.23 | | ttf_parser | 0.08 | 0 | 0 |
+| read_fonts | 0 | 0.21 | 0.21 | | flint_ocean | 0 | 0.07 | 0.07 |
+| flint_player | 0.69 | 0.49 | 0.49 | | flint_audio | 0.09 | 0.27 | 0.27 |
+| vello_cpu | 0 | 0.17 | 0.17 | | harfrust | 0 | 0.17 | 0.17 |
+
+- **A second WebGPU, never run: 1.45 MB of code, 0.73 MB gzipped. Taken
+  out.** egui-wgpu 0.36's default features add `wgpu/webgl` (0.30's had only
+  `fragile-send-sync-non-atomic-wasm`), so since the egui upgrade (#934 to
+  #959) the wasm carried wgpu's WebGL2 backend: wgpu-core, wgpu-hal's GL
+  backend, naga and glow, a whole WebGPU implementation in Rust for a browser
+  without one. The page never starts there: the doorway shows the film. The
+  workspace's `egui-wgpu` is now `default-features = false` with
+  `fragile-send-sync-non-atomic-wasm`, and native builds keep every backend
+  through the workspace's `wgpu` line (`cargo tree -p flint-player -e features
+  -i wgpu` still shows dx12, vulkan, gles and metal). `scripts/wasm-check.sh`
+  (CI's wasm job) fails when `cargo tree -p flint-player --target
+  wasm32-unknown-unknown` holds wgpu-core again, and prints what turns it on.
+  So #415's note in `stylize/custom/check.rs`, no naga in the web player, is
+  true again. Checked in headless Chrome: the built-in scene played 1,240
+  frames in 10 s on WebGPU with no hitch and no error.
+- **egui's new text: 0.97 MB of code, kept.** skrifa, read-fonts, vello_cpu,
+  vello_common, harfrust and kurbo, and epaint's own growth, for the
+  0.09 MB that ttf-parser and ab_glyph were. It's the price of egui 0.36's
+  shaping and rasterizing, and has no switch.
+- **Flint's own crates: +2.65 MB of code over 1,043 commits, +2.45 after the
+  sort.** Spread across the work, with no single cause: the kernel crates
+  (flint_core +0.19 after the sort, flint_script +0.28, flint_render +0.23),
+  and the packages' crates, partly code that moved out of flint_player
+  (−0.20) and flint_debug_ui (−0.07), partly new features (terrain, living,
+  physics' script module, audio, rig, ocean). Script registration alone is
+  +0.48: `api::register_all` and the packages' `ScriptModule::declare` went
+  from 1.16 to 1.64 MB (one function can match both).
+- **The suspects #1526 named are small.** Code by path, at #754 and on main:
+  the frame history 0 and 0.003 MB, the scope recorder and trace writer 0.002
+  and 0.026, frame capture, replay and the frame description 0 and 0.035, the
+  UI documents (`flint_script::ui`) 0.05 and 0.13. Together under 0.2 MB of
+  code.
+- **One sort was 131 KB.** `FlintWorld::in_name_order` is generic over its
+  iterator, so its `sort_unstable_by` was built again in each caller's crate,
+  and the copy built at `opt-level = 3` (#137's hot crates) unrolled ipnsort
+  around the name lookups. The sort is now a non-generic `#[inline(never)]`
+  method, one copy at flint-ecs's `z`: 0.14 MB of `.wasm`, though only 0.01 MB
+  gzipped, since unrolled code compresses well. It's still 0.14 MB less for
+  the browser to compile.
+- **Other dependencies: +0.32 MB.** toml_edit +0.12, hashbrown +0.07,
+  serde_json +0.06, and clap +0.05, new on the web: packages parse their own
+  flags (`flint_audio::VolumeArgs`), and the web player links them too.
+- **Data: +1.09 MB.** Files compiled in (the WGSL, schemas and looks whose
+  bytes appear whole in the data section) went from 0.59 to 0.80 MB; the rest
+  is the strings, tables and vtables of the code above.
+
+**How it was measured.** trunk's `.wasm` has no names, so the attribution
+builds run cargo's output through the same two tools by hand, keeping them.
+Stripped, such a build is within 0.3% of trunk's file; the sizes and gzip
+numbers above are trunk's own. From `crates/flint-player` after `trunk build --release
+--cargo-profile web-release`, with both tools from trunk's cache
+(`%LOCALAPPDATA%/trunkrs/trunk/cache`):
+
+```bash
+wasm-bindgen --target web --keep-debug --out-dir named \
+    ../../target/wasm32-unknown-unknown/web-release/flint-web.wasm
+wasm-opt -Oz -g --enable-bulk-memory --enable-nontrapping-float-to-int \
+    --enable-sign-ext --enable-mutable-globals --enable-simd \
+    --enable-reference-types --enable-multivalue \
+    -o named/named.wasm named/flint-web_bg.wasm
+python ../../tools/web-perf/wasm_crates.py old/named.wasm named/named.wasm --groups
+python ../../tools/web-perf/wasm_crates.py old/named.wasm named/named.wasm --top 40
+python ../../tools/web-perf/wasm_crates.py named/named.wasm --grep 'ScriptModule>::declare'
+```
+
+The old tree builds in a folder of its own with its own `target/`
+(`git archive 868d6c84 | tar -x -C <dir>`), about 5 minutes cold each.
+
+### Media beside the page (#436)
+
+The showcase film is not part of the wasm or any bundle, so the 4 MB gzip
+line above doesn't count it. It is a click-to-play film on the Flint page,
+loaded on its own (`preload="none"` with its poster), and these are its
+sizes, recorded so the next cut can be held to them. The storyboard
+(`flint-examples/film/storyboard.md`, "The 16:9 cut") has the whole table.
+
+| File | Size | |
+|---|---|---|
+| `many-hands-web.mp4` (1920x1080, 30 fps, H.264 crf 32, 2:06) | 36.4 MB | 2.3 Mbit/s |
+| `many-hands-web.webm` (the same, VP9 two-pass at 2.1 Mbit/s) | 33.1 MB | 2.1 Mbit/s |
+| `many-hands-poster.jpg` (1920x1080) | 0.23 MB | |
+
+ASCII glyphs are fine detail in every frame and cost bits accordingly: the
+same cut at crf 27 and 60 fps was 80 MB, and 720p blurs 8-point cells into
+texture. The Flint page's current hero films are 1 to 6 MB; this one is
+for watching, not for a looping hero.
+
 ### The trims (#123)
+
+The `opt-level = "z"` here is history: the build is for speed now
+([Speed over size](#speed-over-size)). The other trims still ship.
 
 Each row adds one lever to the row above it. `flint-web` as
 play.yml builds it (trunk 0.21.14, its `wasm-opt -Oz`), gzip -9 of the
@@ -1453,11 +2313,132 @@ opt-level = 3` raises one crate without giving back the rest.
 Not trimmed:
 
 - **flint_procgen is reachable on the web.** Scene loading resolves
-  `procgen` components through `ProcGenResolver`
-  (`player_app/scene_loading.rs`) into meshes and textures, so it stays.
-  Float uses none, so a `procgen` cargo feature could drop it for games like
-  Float. That needs a measurement first.
+  `model.asset` and texture names through `ProcGenResolver` into meshes and
+  textures. Since #754 it is flint-player's `procgen` feature, and a game
+  that uses none can leave it out: [Features](#features-754) has the sizes.
 - **exr** was reachable only through image's default formats. It's gone now.
 
 3.1 MB gzipped is in the range of other WebGPU game demos. Float's 10 MB of
 data, most of it music, now costs three times what the engine does.
+
+### Features (#754)
+
+The player's optional parts are Cargo features since #754 (ADR 0117 decision
+6): `music`, `rhythm`, `procgen`, `living`, beside `debug-hud`, `audio` and
+`gamepad`, all on by default. The site keeps the defaults, so its wasm is the
+size it was. A game that leaves parts out ships less. trunk 0.21.14 with its
+`wasm-opt -Oz`, `trunk build --release --cargo-profile web-release` plus the
+feature flags, gzip -9 of the page's `.wasm`, 2026-11-12:
+
+| Build | `.wasm` | gzip -9 | Saved (gzip) |
+|---|---|---|---|
+| main before #754 (`8e3d930f`), default features | 12.33 MB | 4.70 MB | |
+| after #754, default features | 12.33 MB | 4.70 MB | 0.00 MB |
+| `--no-default-features --features audio,gamepad,debug-hud` (no music, rhythm, procgen, living) | 11.23 MB | 4.28 MB | 0.42 MB |
+| `--no-default-features` (and no sound card, pads or debug panels) | 10.92 MB | 4.14 MB | 0.56 MB |
+
+- **The default build is over the 4 MB line again.** #137 shipped 3.64 MB;
+  the engine has grown by 1.06 MB gzipped since, with no new lever. The
+  features don't bring it back under on their own: with every default off
+  it is 4.14 MB.
+- **The music, the rhythm game, procgen and living props are 0.42 MB** of
+  the gzipped wasm together (1.10 MB before gzip). Each alone wasn't
+  measured.
+- `trunk build --no-default-features --features ...` passes the flags to
+  cargo; `index.html` names no features, so the page is the same.
+
+### Built for speed (#137)
+
+The list of hot crates is history too: [every crate](#speed-over-size) is at
+`opt-level = 3`. SIMD still ships.
+
+#123 built the whole wasm for size. On a phone, that slows exactly the loops
+a CPU-bound frame spends its time in. Two levers buy some of the speed back:
+
+- **wasm SIMD**: `-C target-feature=+simd128` for `wasm32-unknown-unknown` in
+  `.cargo/config.toml`. Every WebGPU browser runs it. glam's `Vec4`, `Quat`
+  and `Mat4` switch to `v128` lanes under it. It also reaches the
+  AudioWorklet's wasm, which the same target builds.
+- **`opt-level = 3` for the hot crates**: `[profile.web-release.package.*]`
+  for rhai, flint-script, flint-render, wgpu, glam, kira, cpal,
+  symphonia-core, symphonia-codec-vorbis and flint-audio. The rest of the
+  wasm stays at `z`. The overrides survive fat LTO, because LLVM keeps each
+  function's `optsize`/`minsize` attributes when the modules merge.
+
+Sizes (trunk 0.21.14, its `wasm-opt`, gzip -9 of the page's `.wasm`; the
+worklet's wasm adds 0.07 MB either way):
+
+| Build | `.wasm` | gzip -9 | |
+|---|---|---|---|
+| main before #137 (opt `z`, no SIMD) | 7.48 MB | 3.19 MB | |
+| + SIMD | | 3.11 MB (measured before #136, against 3.13) | smaller |
+| + SIMD, hot crates at `s` | | 3.30 MB (before #136) | not measured on the phone |
+| **+ SIMD, hot crates at `3`** (what ships) | 9.10 MB | **3.64 MB** | |
+| + flint-player, the ECS, runtime, animation, particles, core at `3` | 10.94 MB | 4.12 MB | over the 4 MB line |
+| everything at `3` | | 4.38 MB (before #136) | over the line |
+| what ships, with `wasm-opt -O3` instead of `-Oz` | 9.32 MB | 3.64 MB | no faster (below) |
+
+**On the phone.** Pixel 8 Pro, Chrome 156, Float, `?perf=1`, served from
+`trunk build` output over `adb reverse`. Each run lasts 90 s from Begin, and
+the perf windows are averaged from 40 s on. Builds alternate, with a cooldown
+before each run until the skin temperature stops falling. On USB power the
+phone rests at 39 °C skin, thermal status 1, and no lower. The phone is shared
+through `.pixel-lock` with the other sessions profiling it, so no other game
+tab was open during a run.
+
+| ms a frame (mean of runs) | main | SIMD + hot crates at 3 | Change |
+|---|---|---|---|
+| CPU | 17.66 (17.14, 18.17) | 15.94 (16.06, 15.54, 16.23) | **−10%** |
+| scripts | 6.84 | 5.46 | **−20%** |
+| render | 4.81 | 4.79 | 0 |
+| sync | 2.86 | 2.69 | −6% |
+| anim/fx | 1.48 | 1.38 | −7% |
+| frame p50 | 33.3 | 33.3 | held at 30 fps (#140) |
+
+- **Scripts are where it pays.** rhai's interpreter loop is the hottest code
+  the main thread runs, and `z` had made it a fifth slower.
+- **Render doesn't move.** After #139 its 4.8 ms is mostly WebGPU calls across
+  the JS boundary, not Rust.
+- **The frame target (20% less CPU) wasn't reached.** When #137 was written,
+  the mix ran on the main thread, and the audio target counted on it. #136
+  moved the mix into an AudioWorklet that is already built at `opt-level = 3`,
+  and #138 made it cheaper, so the main thread no longer pays for it. What's
+  left is about a third scripts. 10% of the frame and 20% of the scripts is
+  what the build alone can give.
+- **Widening the list costs too much.** Adding the player and ECS crates goes
+  past 4 MB. `wasm-opt -O3` instead of `-Oz` changed neither the size nor the
+  speed: 16.26 ms CPU over two runs against 15.94, so the page keeps `-Oz`.
+
+### Speed over size
+
+Since 2026-12-03 `web-release` is `opt-level = 3` and the page's `wasm-opt`
+is `-O3`. The size-first profile (#123) kept every crate not on #137's list at
+`z`, physics among them, to hold a 4 MB gzip line the build had already passed
+(6.6 MB). Chris chose speed as the default: games are CPU-bound, and players
+are used to loading bars.
+
+Flint Kart, Oval Plus, six karts on the vehicle package, at `025f8843`: headless
+Chrome 158, Intel xe-lpg, 1280x720 window, `?perf=1` averaged over 10 s windows
+at 20, 31 and 42 s, three runs a build, interleaved. Each range is the
+averages of those three windows. Gzip is the default level in this table and
+-9 above.
+
+| Build | Physics a step | Mean frame | `.wasm` | gzip |
+|---|---|---|---|---|
+| `z`, #137's crates at 3 (before) | 10.7-12.2 ms | 52-69 ms | 17.33 MB | 6.64 MB |
+| + rapier3d, parry3d, nalgebra, simba, flint-physics, flint-vehicle at 3 | 1.7-1.8 ms | 16 ms | 18.21 MB | 6.91 MB |
+| **everything at 3, `wasm-opt -O3`** (what ships) | 1.6-2.0 ms | 15-16 ms | 24.68 MB | 8.49 MB |
+
+- **The frames compound it.** Physics steps 60 times a second of play, so a
+  frame that takes 60 ms runs about four steps, which makes it slower again.
+  The old build's Auto quality fell to Low in the logs read and stayed there.
+- **Only physics moved.** The other nine games of play.chaps.dev ran the two
+  builds on one host, one run each, with no script errors or failed requests,
+  and no game faster or slower throughout. Single windows differed by up to
+  about 8% either way, with nothing to say that isn't noise. So everything at
+  3 buys Flint Kart nothing that the six physics crates didn't; it is here
+  as the default, so the next hot crate isn't found by a player.
+- **What it costs is 1.8 MB gzipped**, on every first visit. Start-up wasn't
+  measured, nor a phone, where compiling a larger wasm takes longer.
+- **A crate that isn't hot can go back** to `z` with
+  `[profile.web-release.package.<crate>] opt-level = "z"`.

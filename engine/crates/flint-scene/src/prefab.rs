@@ -1,32 +1,55 @@
 //! Prefab expansion — loads .prefab.toml templates and expands instances into scene entities
 
 use crate::format::{PrefabFile, SceneFile};
-use flint_core::{FlintError, Result};
-use std::collections::HashMap;
+use flint_core::project::{AssetKind, Project};
 use flint_core::vfs;
+use flint_core::{FlintError, Result};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Expand all prefab instances in a scene file, inserting their entities into `scene.entities`.
 /// Must be called before entity creation (two-pass load).
+///
+/// A template is found by the project's one asset search
+/// (`AssetKind::Prefabs`, ADR 0114): `prefabs/<name>.prefab.toml` beside the
+/// scene, in each directory above it up to the project root, then in the
+/// engine. The project is the one the scene file is found in.
 pub fn expand_prefabs(scene: &mut SceneFile, scene_path: &Path) -> Result<()> {
     if scene.prefabs.is_empty() {
         return Ok(());
     }
+    expand_prefabs_in(scene, scene_path, &Project::for_scene(scene_path))
+}
 
-    let scene_dir = scene_path.parent().unwrap_or_else(|| Path::new("."));
+/// [`expand_prefabs`] for a host that already holds the scene's project.
+pub fn expand_prefabs_in(
+    scene: &mut SceneFile,
+    scene_path: &Path,
+    project: &Project,
+) -> Result<()> {
+    if scene.prefabs.is_empty() {
+        return Ok(());
+    }
+
+    let scene_dir = scene_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
 
     // Cache loaded prefab templates by template name
     let mut cache: HashMap<String, PrefabFile> = HashMap::new();
 
     // Collect instances (we need to drain prefabs to avoid borrow conflict)
-    let instances: Vec<_> = scene.prefabs.drain().collect();
+    let instances: Vec<_> = std::mem::take(&mut scene.prefabs).into_iter().collect();
 
     for (_instance_name, instance) in &instances {
         // Load template (cached)
         let prefab = if let Some(cached) = cache.get(&instance.template) {
             cached.clone()
         } else {
-            let prefab_path = resolve_prefab_path(scene_dir, &instance.template)?;
+            let prefab_path = project
+                .resolve(AssetKind::Prefabs, &instance.template, scene_dir)
+                .map_err(|not_found| FlintError::ParseError(not_found.to_string()))?;
             let content = vfs::read_to_string(&prefab_path).map_err(|e| {
                 FlintError::ParseError(format!(
                     "Failed to read prefab '{}': {}",
@@ -79,6 +102,14 @@ pub fn expand_prefabs(scene: &mut SceneFile, scene_path: &Path) -> Result<()> {
             // Apply per-instance overrides (deep merge at field level)
             if let Some(entity_overrides) = instance.overrides.get(entity_suffix) {
                 for (comp_name, override_value) in entity_overrides {
+                    // `parent` is the entity's, not a component (#1360): the
+                    // parent's name in the scene as it is, `""` for none
+                    if comp_name == "parent" {
+                        if let toml::Value::String(parent) = override_value {
+                            entity.parent = (!parent.is_empty()).then(|| parent.clone());
+                            continue;
+                        }
+                    }
                     deep_merge_component(&mut entity.components, comp_name, override_value.clone());
                 }
             }
@@ -88,32 +119,6 @@ pub fn expand_prefabs(scene: &mut SceneFile, scene_path: &Path) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Search for a prefab file: tries `scene_dir/prefabs/{name}.prefab.toml`
-/// then `scene_dir/../prefabs/{name}.prefab.toml` (project root pattern).
-fn resolve_prefab_path(scene_dir: &Path, template_name: &str) -> Result<std::path::PathBuf> {
-    let filename = format!("{}.prefab.toml", template_name);
-
-    // Try scene_dir/prefabs/
-    let path1 = scene_dir.join("prefabs").join(&filename);
-    if vfs::exists(&path1) {
-        return Ok(path1);
-    }
-
-    // Try scene_dir/../prefabs/ (project root when scenes/ is a subdirectory)
-    if let Some(parent) = scene_dir.parent() {
-        let path2 = parent.join("prefabs").join(&filename);
-        if vfs::exists(&path2) {
-            return Ok(path2);
-        }
-    }
-
-    Err(FlintError::ParseError(format!(
-        "Prefab template '{}' not found (searched {}/prefabs/ and parent)",
-        template_name,
-        scene_dir.display()
-    )))
 }
 
 /// Recursively substitute `${VAR}` patterns in string values within a toml::Value tree.
@@ -144,7 +149,7 @@ fn substitute_in_value(value: &mut toml::Value, vars: &HashMap<String, String>) 
 /// Deep-merge override data into an entity's component map.
 /// If the component already exists as a Table, merge fields. Otherwise replace.
 fn deep_merge_component(
-    components: &mut HashMap<String, toml::Value>,
+    components: &mut BTreeMap<String, toml::Value>,
     comp_name: &str,
     override_value: toml::Value,
 ) {
@@ -203,7 +208,7 @@ mod tests {
 
     #[test]
     fn test_deep_merge_component() {
-        let mut components = HashMap::new();
+        let mut components = BTreeMap::new();
         components.insert(
             "kart_physics".to_string(),
             toml::toml! {
@@ -229,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_deep_merge_adds_new_component() {
-        let mut components = HashMap::new();
+        let mut components = BTreeMap::new();
         let override_val: toml::Value = toml::toml! {
             throttle = 0.0
             steering = 0.0
@@ -249,12 +254,15 @@ mod tests {
                 description: None,
                 input_config: None,
                 preload_audio: true,
+                prewarm: None,
             },
             camera: None,
             environment: None,
             post_process: None,
-            prefabs: HashMap::new(),
-            entities: HashMap::new(),
+            tables: toml::Table::new(),
+            prefabs: BTreeMap::new(),
+            entities: BTreeMap::new(),
+            written: toml::Table::new(),
         };
 
         // Add an entity named "p_kart" that would collide
@@ -266,5 +274,100 @@ mod tests {
         // but we can verify the collision detection logic by testing
         // that the entities map already has the key
         assert!(scene.entities.contains_key("p_kart"));
+    }
+
+    const LAMP: &str = "[prefab]\nname = \"lamp\"\n\n[entities.bulb]\n";
+    const SCENE: &str =
+        "[scene]\nname = \"cave\"\n\n[prefabs.porch]\ntemplate = \"lamp\"\nprefix = \"porch\"\n";
+
+    fn expanded(files: &[(&str, &str)], scene_path: &str) -> Result<SceneFile> {
+        let mut source = flint_core::vfs::MemorySource::new();
+        for (path, text) in files {
+            source.insert(path, *text);
+        }
+        flint_core::vfs::scoped(std::sync::Arc::new(source), || {
+            let mut scene: SceneFile = toml::from_str(SCENE).unwrap();
+            expand_prefabs(&mut scene, Path::new(scene_path))?;
+            Ok(scene)
+        })
+    }
+
+    #[test]
+    fn a_scene_two_folders_deep_finds_the_projects_prefab() {
+        // Before the one resolver (ADR 0114) a prefab was looked for beside
+        // the scene and one level up, and no further.
+        let scene = "game/scenes/act1/cave/a.scene.toml";
+        let found = expanded(
+            &[
+                ("game/flint.toml", ""),
+                ("game/prefabs/lamp.prefab.toml", LAMP),
+                (scene, SCENE),
+            ],
+            scene,
+        )
+        .unwrap();
+        assert!(found.entities.contains_key("porch_bulb"));
+    }
+
+    #[test]
+    fn the_nearest_prefab_of_a_name_wins() {
+        let scene = "game/scenes/a.scene.toml";
+        let near = "[prefab]\nname = \"lamp\"\n\n[entities.wick]\n";
+        let found = expanded(
+            &[
+                ("game/flint.toml", ""),
+                ("game/prefabs/lamp.prefab.toml", LAMP),
+                ("game/scenes/prefabs/lamp.prefab.toml", near),
+                (scene, SCENE),
+            ],
+            scene,
+        )
+        .unwrap();
+        assert!(found.entities.contains_key("porch_wick"));
+        assert!(!found.entities.contains_key("porch_bulb"));
+    }
+
+    #[test]
+    fn a_missing_prefab_lists_every_path_tried() {
+        let scene = "game/scenes/act1/a.scene.toml";
+        let err = expanded(&[("game/flint.toml", ""), (scene, SCENE)], scene).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("prefab 'lamp' not found. Tried:"), "{text}");
+        for tried in [
+            "game/scenes/act1/prefabs/lamp.prefab.toml",
+            "game/scenes/prefabs/lamp.prefab.toml",
+            "game/prefabs/lamp.prefab.toml",
+        ] {
+            assert!(text.contains(tried), "{tried} in {text}");
+        }
+    }
+
+    /// #1360: an override's `parent` is the entity's parent, named as the
+    /// scene names it, and `""` takes the template's away; it is no
+    /// component
+    #[test]
+    fn an_overrides_parent_is_the_entitys_parent() {
+        let lamp = "[prefab]\nname = \"lamp\"\n\n[entities.base]\n\n\
+                    [entities.bulb]\nparent = \"base\"\n\n[entities.wick]\nparent = \"base\"\n";
+        let scene = "[scene]\nname = \"cave\"\n\n[prefabs.porch]\ntemplate = \"lamp\"\n\
+                     prefix = \"porch\"\n\n[prefabs.porch.overrides.bulb]\nparent = \"table\"\n\n\
+                     [prefabs.porch.overrides.wick]\nparent = \"\"\n\n[entities.table]\n";
+        let path = "game/scenes/a.scene.toml";
+        let mut source = flint_core::vfs::MemorySource::new();
+        source.insert("game/flint.toml", "");
+        source.insert("game/prefabs/lamp.prefab.toml", lamp);
+        source.insert(path, scene);
+        let found = flint_core::vfs::scoped(std::sync::Arc::new(source), || {
+            let mut file: SceneFile = toml::from_str(scene).unwrap();
+            expand_prefabs(&mut file, Path::new(path)).map(|_| file)
+        })
+        .unwrap();
+        let bulb = &found.entities["porch_bulb"];
+        assert_eq!(bulb.parent.as_deref(), Some("table"));
+        assert!(!bulb.components.contains_key("parent"));
+        assert_eq!(found.entities["porch_wick"].parent, None);
+        assert!(!found.entities["porch_wick"]
+            .components
+            .contains_key("parent"));
     }
 }

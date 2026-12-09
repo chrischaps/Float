@@ -90,27 +90,17 @@ fn android_main(app: AndroidApp) {
     let asset_manager = app.asset_manager();
     asset_extractor::extract_assets(&asset_manager, &data_dir, version);
 
-    // Load schemas
-    let schema_dir = data_dir.join("schemas");
-    let engine_schema_dir = data_dir.join("engine").join("schemas");
+    // A device profiling run's overrides (FlintKart#54), if one was pushed.
+    // Read before the scene and the renderer, so its env vars are set when
+    // the engine looks for them.
+    let profile = DevProfile::load(&data_dir);
 
-    let mut schema_paths: Vec<String> = Vec::new();
-    if engine_schema_dir.is_dir() {
-        schema_paths.push(engine_schema_dir.to_string_lossy().to_string());
-    }
-    if schema_dir.is_dir() {
-        schema_paths.push(schema_dir.to_string_lossy().to_string());
-    }
-
-    let schema_path_refs: Vec<&str> = schema_paths.iter().map(|s| s.as_str()).collect();
-    let registry = flint_schema::SchemaRegistry::load_from_directories(&schema_path_refs)
-        .unwrap_or_else(|e| {
-            log::warn!("Failed to load schemas: {e}");
-            flint_schema::SchemaRegistry::new()
-        });
-
-    // Find the scene file — check android.toml config first, then discover
-    let scene_path = find_configured_scene(&data_dir)
+    // Find the scene file: the dev profile's, then android.toml's, then
+    // discover
+    let scene_path = profile
+        .as_ref()
+        .and_then(|p| p.scene_path(&data_dir))
+        .or_else(|| find_configured_scene(&data_dir))
         .or_else(|| find_scene(&data_dir))
         .unwrap_or_else(|| {
             log::error!("No .scene.toml file found in {}", data_dir.display());
@@ -118,6 +108,12 @@ fn android_main(app: AndroidApp) {
         });
 
     log::info!("Loading scene: {}", scene_path.display());
+
+    // Schemas through the one resolver (ADR 0114, #797): the game's
+    // `flint.toml` was packed with it, so its `[project] schemas` names
+    // them, `engine/schemas/examples` included; a game with no list gets
+    // the two directories Gradle copies in, engine's then game's.
+    let (registry, schema_dirs) = load_schemas(&data_dir, &scene_path);
 
     // Parse scene
     let (world, scene_file) = flint_scene::load_scene(&scene_path, &registry).unwrap_or_else(|e| {
@@ -135,24 +131,24 @@ fn android_main(app: AndroidApp) {
         scene_input_config,
     );
 
-    // Set schema paths for scene transitions
-    player.set_schema_paths(schema_paths);
+    // The registry the scene loaded with, kept for chunks and transitions
+    // (ADR 0115, #683), and where its directories came from
+    player.set_schemas(registry, schema_dirs);
 
     // Register the JNI gamepad axis reader so PlayerApp can poll trigger/right-stick values
     player.set_android_axis_reader(read_gamepad_axes);
 
-    // Apply scene-level camera/post-process if present
-    if let Some(camera_def) = scene_file.camera {
-        player.scene_camera = Some(camera_def);
-    }
-    if let Some(pp_def) = scene_file.post_process {
-        player.scene_post_process = Some(pp_def);
-    }
-    if let Some(env) = &scene_file.environment {
-        if let Some(skybox) = &env.skybox {
-            player.skybox_path = Some(skybox.clone());
-        }
-    }
+    // The launch's options, through the call the desktop's flags and the
+    // page's query take (#1142): a dev profile's, else none
+    profile
+        .as_ref()
+        .map(DevProfile::options)
+        .unwrap_or_default()
+        .apply(&mut player);
+
+    // Skybox, ambient, shading levers, camera and post from the scene file,
+    // as the desktop player applies them
+    player.apply_scene_settings(&scene_file);
 
     // Enable gamepad trigger and right-stick axes for GameActivity's native event processing.
     // By default only X and Y (left stick) are enabled. Our JNI bridge handles these too,
@@ -172,6 +168,48 @@ fn android_main(app: AndroidApp) {
 
     log::info!("Entering event loop");
     event_loop.run_app(&mut player).expect("Event loop error");
+}
+
+/// The schema registry for `scene` and the directories it was read from:
+/// the manifest's list, else `engine/schemas` and `schemas` as packed
+/// ([`flint_core::project::packed_schema_dirs`]). A list naming a directory
+/// the APK doesn't hold is logged with the name, and the packed pair loads
+/// instead, so the game still starts and logcat says what to fix.
+fn load_schemas(
+    data_dir: &std::path::Path,
+    scene: &std::path::Path,
+) -> (
+    flint_schema::SchemaRegistry,
+    flint_core::project::SchemaDirs,
+) {
+    use flint_core::project;
+    let packed = [
+        data_dir.join("engine").join("schemas"),
+        data_dir.join("schemas"),
+    ];
+    let dirs = project::packed_schema_dirs(scene, &packed).unwrap_or_else(|e| {
+        log::error!("Schemas: {e}. Loading the packed engine and game schemas instead");
+        project::host_schema_dirs(&packed, Some(scene))
+    });
+    // Only the packages this player has (#1529)
+    let dirs = flint_player::packages::built_schema_dirs(dirs);
+    log::info!(
+        "Schemas ({}): {}",
+        dirs.source.name(),
+        dirs.dirs
+            .iter()
+            .map(|d| project::shown(d))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut registry = flint_schema::SchemaRegistry::load_from_directories(&dirs.dirs)
+        .unwrap_or_else(|e| {
+            log::warn!("Failed to load schemas: {e}");
+            flint_schema::SchemaRegistry::new()
+        });
+    // What it lacks is the player's line to name (#1601)
+    flint_player::packages::mark_built_without(&mut registry);
+    (registry, dirs)
 }
 
 /// Read the `scene` field from `android.toml` if present in extracted assets.
@@ -243,5 +281,126 @@ fn find_scene_recursive(dir: &std::path::Path, scenes: &mut Vec<std::path::PathB
     // Then recurse into subdirectories
     for subdir in subdirs {
         find_scene_recursive(&subdir, scenes);
+    }
+}
+
+/// A device profiling run's overrides: `dev_profile.toml` in the app's
+/// internal files, written over adb (`adb shell run-as <package>` on a debug
+/// build) and never shipped in the APK. Every key is optional:
+///
+/// ```toml
+/// scene = "scenes/_prof_oval_plus.scene.toml"  # start here, not android.toml's
+/// render_scale = "0.75"                        # as --render-scale: 0.25-1 or auto
+/// msaa = 4                                     # as --msaa: 1 or 4
+/// perf = true                                  # as --perf: a line to logcat every 10 s
+/// [env]                                        # the engine's FLINT_* switches
+/// FLINT_SHADOWS = "0"
+/// [quality]                                    # as --quality (FlintKart#55)
+/// shadow_cascades = 2
+/// ssao = false
+/// ```
+///
+/// `quality = "shadow_cascades=2,ssao=0"` works too. A game's own graphics
+/// setting doesn't come through here: its scripts call `set_quality`.
+///
+/// The desktop player takes these on its command line; Android has none, so
+/// a file stands in for it.
+struct DevProfile {
+    table: toml::Table,
+}
+
+impl DevProfile {
+    const FILE: &'static str = "dev_profile.toml";
+
+    fn load(data_dir: &std::path::Path) -> Option<Self> {
+        let path = data_dir.join(Self::FILE);
+        #[allow(clippy::disallowed_methods)] // the app's own files, not game assets
+        let text = std::fs::read_to_string(&path).ok()?;
+        let table: toml::Table = match text.parse() {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("{}: {e}", path.display());
+                return None;
+            }
+        };
+        log::info!("Dev profile: {}", text.trim().replace('\n', " | "));
+        if let Some(env) = table.get("env").and_then(|v| v.as_table()) {
+            for (key, value) in env {
+                let value = match value {
+                    toml::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                std::env::set_var(key, value);
+            }
+        }
+        // The perf lines also go to `perf.log` beside the profile, started
+        // fresh each run: a busy device's logcat can drop or evict them.
+        if table.get("perf").and_then(|v| v.as_bool()).unwrap_or(false)
+            && !flint_core::env::PERF_LOG.is_set()
+        {
+            let log = data_dir.join("perf.log");
+            let _ = std::fs::remove_file(&log);
+            std::env::set_var(flint_core::env::PERF_LOG.name, &log);
+        }
+        Some(Self { table })
+    }
+
+    fn scene_path(&self, data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        let scene = data_dir.join(self.table.get("scene")?.as_str()?);
+        if scene.is_file() {
+            Some(scene)
+        } else {
+            log::warn!("Dev profile scene not found: {}", scene.display());
+            None
+        }
+    }
+
+    /// The profile's [`flint_player::PlayOptions`], the struct the desktop's
+    /// flags and the page's query build too (#1142). A value that doesn't
+    /// read goes to logcat and the game plays without it.
+    fn options(&self) -> flint_player::PlayOptions {
+        let t = &self.table;
+        let mut options = flint_player::PlayOptions::default();
+        if let Some(msaa) = t.get("msaa").and_then(|v| v.as_integer()) {
+            options.msaa = if msaa >= 4 { 4 } else { 1 };
+        }
+        let scale = match t.get("render_scale") {
+            Some(toml::Value::String(s)) => Some(s.clone()),
+            Some(toml::Value::Float(f)) => Some(f.to_string()),
+            Some(toml::Value::Integer(i)) => Some(i.to_string()),
+            _ => None,
+        };
+        if let Some(scale) = scale {
+            if let Err(e) =
+                options.read_render_scale(flint_player::RenderScaleSetting::default(), &scale)
+            {
+                log::warn!("Dev profile render_scale {e}");
+            }
+        }
+        // Quality settings (FlintKart#55), the same reader as the desktop's
+        // --quality and the page's ?quality=: a string or a table. Every
+        // setting that doesn't read is said; the ones that do apply.
+        let quality = match t.get("quality") {
+            Some(toml::Value::String(s)) => s.clone(),
+            Some(toml::Value::Table(table)) => {
+                flint_player::QualitySettings::query_from_toml(table)
+            }
+            _ => String::new(),
+        };
+        if !quality.is_empty() && options.read_quality(&quality).is_err() {
+            // A feature's `<package>.<key>` is judged once the renderer
+            // exists (#1783)
+            for e in flint_player::QualitySettings::default()
+                .apply_str(&quality)
+                .into_iter()
+                .filter(|e| !e.is_unknown_feature_key())
+            {
+                log::warn!("Dev profile quality: {e}");
+            }
+        }
+        if t.get("perf").and_then(|v| v.as_bool()).unwrap_or(false) {
+            options.perf = Some(true);
+        }
+        options
     }
 }

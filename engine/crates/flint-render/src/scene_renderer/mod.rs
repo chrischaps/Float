@@ -1,97 +1,212 @@
 //! Scene renderer - converts FlintWorld entities to GPU meshes
 
+use crate::gpu_counts::{CountedBuffer, CountedDevice, CountedQueue};
+mod answers;
+mod assets;
+mod binding;
+mod capture;
+mod describe;
+mod draw_list;
+mod draw_times;
+mod draws;
 mod extract;
+mod features;
+mod fog_veil;
+mod frame;
 mod helpers;
-mod particles;
+mod instancing;
+mod kept_draws;
+mod lights;
+mod msaa;
+mod overdraw;
+mod pipelines;
+mod post;
+mod post_chain;
 mod render_passes;
+mod selection;
+mod sky;
+mod splines;
+mod stats;
+mod style_mask;
+mod style_stages;
+mod views;
 
-pub use particles::load_particle_textures;
+pub use binding::{BoundScene, SceneBinding};
+pub use capture::HeldFrameCapture;
+pub use describe::FrameHost;
+pub use draw_list::Blend;
+use draw_list::{Draw, DrawItem, DrawList, Layer, Slot, Stage, VertexStage};
+pub(crate) use draw_times::DrawTimes;
+pub use draw_times::DrawTimesRead;
+pub(crate) use features::{CoreCx, EntitySink, ItemSink};
+pub(crate) use fog_veil::{FOG_VEIL_BLEND, FOG_VEIL_FORMAT};
+pub use frame::{DrawControls, DrawLimit, FrameInputs, SteppedPass, View2d};
+pub(crate) use helpers::mat4_inv_transpose;
+pub(crate) use overdraw::TwinPick;
+use post::next_post_config_generation;
 use render_passes::RenderPhase;
+pub use splines::{
+    load_scene_splines, load_scene_splines_holding, sweep_held_spline, HeldSpline, LoadedSplines,
+    SplineCollider,
+};
 
-use helpers::{identity_matrix, mat4_inv_transpose};
+pub use lights::LightingLevers;
 
-use crate::billboard_pipeline::BillboardPipeline;
+use crate::bind_cache::{ArenaSlot, TransformArena};
 use crate::bitmap_font::BitmapFont;
 use crate::camera::Camera;
 use crate::context::RenderContext;
 use crate::debug::{DebugMode, DebugState};
 use crate::gpu_mesh::MeshCache;
-use crate::grass_pipeline::{
-    check_grass_mask_patch, GrassComputeUniforms, GrassEntityPosition, GrassGround, GrassHeight, GrassInstanceGpu,
-    GrassCountReadback, GrassDrawArgs, GrassPipeline, GrassRenderUniforms, MAX_GRASS_ENTITIES,
-};
-use crate::particle_pipeline::{ParticleDrawCall, ParticlePipeline};
-use crate::pipeline::{
-    BlendMode, DirectionalLight, LightUniforms, MaterialUniforms, PointLight, RenderPipeline,
-    SpotLight, TransformUniforms, MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS,
-};
+use crate::pipeline::{MaterialUniforms, SceneLayouts, TransformUniforms};
 use crate::postprocess::{
     PostProcessConfig, PostProcessPipeline, PostProcessResources, HDR_FORMAT,
 };
 use crate::primitives::create_grid_mesh;
 use crate::shadow::{ShadowPass, DEFAULT_SHADOW_RESOLUTION};
-use crate::skinned_pipeline::SkinnedPipeline;
-use crate::skybox_pipeline::{SkyboxPipeline, SkyboxUniforms};
-use crate::sprite2d_pipeline::{Sprite2dInstanceGpu, Sprite2dPipeline};
-use crate::terrain_pipeline::{TerrainDrawCall, TerrainPipeline, TerrainUniforms};
-use crate::texture_cache::{open_image, TextureCache};
+use crate::texture_cache::TextureCache;
+use crate::wooze_pipeline::{grow_bounds, DriftUniforms, ShallowWoozeDraw, ShallowWoozeUniforms};
 use flint_core::components as comp;
-use flint_core::toml_util::toml_f32;
-use flint_core::vfs;
-use flint_core::{Transform, Vec3};
+use flint_core::Transform;
 use flint_ecs::FlintWorld;
 use flint_import::ImportResult;
+use pipelines::{Present, ScenePipelines};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
+
+/// A scope and the `scene_dir` it was made for.
+type AssetScopeFor = (
+    Option<std::path::PathBuf>,
+    Arc<flint_core::project::AssetScope>,
+);
 
 /// Default main-pass clear colour (linear RGBA), matching the historical
 /// dark slate background.
 pub const DEFAULT_CLEAR_COLOR: [f32; 4] = [0.1, 0.1, 0.15, 1.0];
 
-/// Visual representation for an archetype
+/// The base colour of an imported model's mesh that has no material: the
+/// green the first demo's `furniture` drew in, kept when the renderer stopped
+/// naming archetypes (#751) so a material-less model looks as it did.
+pub(super) const MODEL_FALLBACK_COLOR: [f32; 4] = [0.27, 1.0, 0.53, 1.0];
+
+/// [`MODEL_FALLBACK_COLOR`] for a skinned model: the first demo's
+/// `character` yellow.
+pub(super) const SKINNED_MODEL_FALLBACK_COLOR: [f32; 4] = [1.0, 1.0, 0.27, 1.0];
+
+/// A single draw call with its own GPU resources. `Clone` copies the
+/// handles: what a kept entity's items are pushed again from (#1831).
+#[allow(dead_code)]
 #[derive(Clone)]
-pub struct ArchetypeVisual {
-    pub color: [f32; 4],
-    pub wireframe: bool,
-    pub default_size: [f32; 3],
+pub(super) struct DrawCall {
+    // GPU handles are `Arc`s so the per-entity caches below can hand the
+    // same buffers and bind groups to every frame's draw list. Since wgpu
+    // 24 every handle is `Clone` too, but #960 kept the `Arc`s: the draw
+    // list clones these every frame, and in wgpu 30 a `Buffer` clone is two
+    // reference counts (the handle's and its map context's) where an `Arc`
+    // is one, while a `BindGroup` clone is one either way. They aren't keys
+    // (`BindCache` keys on the handles themselves), so nothing is gained.
+    vertex_buffer: Arc<CountedBuffer>,
+    index_buffer: Arc<CountedBuffer>,
+    index_count: u32,
+    is_wireframe: bool,
+    transform: TransformTarget,
+    transform_bind_group: Arc<wgpu::BindGroup>,
+    material_buffer: Arc<MaterialBuffer>, // kept alive for bind group
+    material_bind_group: Arc<wgpu::BindGroup>,
+    model: [[f32; 4]; 4],
+    model_inv_transpose: [[f32; 4]; 4],
+    sort_depth: f32,
+    /// World-space bounds for frustum culling. `None` draws are never culled.
+    world_aabb: Option<([f32; 3], [f32; 3])>,
+    /// World-space bounds of a draw that isn't culled by them (a
+    /// procedural box), for the per-entity style scissor (#385): it reads
+    /// `world_aabb`, else these.
+    style_aabb: Option<([f32; 3], [f32; 3])>,
+    /// The camera distances this draw is drawn at: its mesh's level of detail
+    /// and the entity's `lod.draw_distance`. `None` draws at every distance.
+    lod: Option<DrawLod>,
+    /// Drawn with no face culled, in the scene and shadow passes: its
+    /// material is glTF `doubleSided` (#623).
+    double_sided: bool,
+    /// The camera distances, in metres before the draw-distance scale, over
+    /// which it dithers away (#1892): the entity's `lod.fade` up to its
+    /// `lod.draw_distance`, measured from its origin. Only a batched copy
+    /// fades (a draw alone is cut at the draw distance, as before); a
+    /// faded copy batches even alone. `None`: no fade.
+    fade: Option<[f32; 2]>,
 }
 
-impl Default for ArchetypeVisual {
+/// A draw's level of detail in world space: the band of camera distances it
+/// draws in, measured to the closest point of `ref_min..ref_max` (the box
+/// every level of its group shares, so the levels hand over cleanly).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DrawLod {
+    pub band: flint_import::LodBand,
+    pub ref_min: [f32; 3],
+    pub ref_max: [f32; 3],
+}
+
+impl DrawLod {
+    /// Whether a camera at `eye` draws it, under the renderer's scales.
+    pub fn visible_from(&self, eye: [f32; 3], lod_scale: f32, draw_scale: f32) -> bool {
+        let d = distance_to_box(eye, self.ref_min, self.ref_max);
+        self.band.visible_at(d, lod_scale, draw_scale)
+    }
+}
+
+/// Distance from `p` to the closest point of the box (0 inside it).
+pub(super) fn distance_to_box(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let mut d2 = 0.0;
+    for i in 0..3 {
+        let v = (min[i] - p[i]).max(0.0).max(p[i] - max[i]);
+        d2 += v * v;
+    }
+    d2.sqrt()
+}
+
+/// The renderer's distance levers (#56). `lod_scale` multiplies every level
+/// switch distance (below 1 a model drops to its simpler levels sooner);
+/// `draw_distance_scale` multiplies every draw distance (below 1 far things
+/// stop drawing sooner). They are the quality keys `lod_scale` and
+/// `draw_distance_scale` (#1149), which the renderer keeps in its
+/// [`QualitySettings`](crate::QualitySettings): both start at 1, or at
+/// their aliases `FLINT_LOD_SCALE` / `FLINT_DRAW_DISTANCE_SCALE`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LodSettings {
+    pub lod_scale: f32,
+    pub draw_distance_scale: f32,
+}
+
+impl Default for LodSettings {
     fn default() -> Self {
         Self {
-            color: [0.5, 0.5, 0.5, 1.0],
-            wireframe: false,
-            default_size: [1.0, 1.0, 1.0],
+            lod_scale: 1.0,
+            draw_distance_scale: 1.0,
         }
     }
 }
 
-/// A single draw call with its own GPU resources
-#[allow(dead_code)]
-pub(super) struct DrawCall {
-    // GPU handles are `Arc`s so the per-entity caches below can hand the
-    // same buffers and bind groups to every frame's draw list (wgpu 23
-    // resources are not `Clone`).
-    vertex_buffer: Arc<wgpu::Buffer>,
-    index_buffer: Arc<wgpu::Buffer>,
-    index_count: u32,
-    is_wireframe: bool,
-    /// Whether the draw goes into the shadow cascades: the entity's
-    /// `material.cast_shadows`, true unless it says otherwise (ADR 0100).
-    casts_shadow: bool,
-    transform_buffer: Arc<wgpu::Buffer>,
-    transform_bind_group: Arc<wgpu::BindGroup>,
-    material_buffer: Arc<wgpu::Buffer>, // kept alive for bind group
-    material_bind_group: Arc<wgpu::BindGroup>,
-    model: [[f32; 4]; 4],
-    model_inv_transpose: [[f32; 4]; 4],
-    entity_id: Option<flint_core::EntityId>,
-    blend_mode: BlendMode,
-    sort_depth: f32,
-    /// World-space bounds for frustum culling. `None` draws are never culled.
-    world_aabb: Option<([f32; 3], [f32; 3])>,
+impl LodSettings {
+    /// The smallest scale accepted: zero would draw only the last level and
+    /// nothing with a draw distance.
+    pub const MIN_SCALE: f32 = flint_core::quality::MIN_DISTANCE_SCALE;
+
+    /// The defaults under the aliases `FLINT_LOD_SCALE` and
+    /// `FLINT_DRAW_DISTANCE_SCALE`, as
+    /// [`QualitySettings::from_env`](crate::QualitySettings::from_env) reads
+    /// them. A value under [`Self::MIN_SCALE`] warns (the table's minimum).
+    pub fn from_env() -> Self {
+        Self::of(&crate::QualitySettings::from_env())
+    }
+
+    /// The levers a quality setting holds.
+    pub fn of(q: &crate::QualitySettings) -> Self {
+        Self {
+            lod_scale: q.lod_scale,
+            draw_distance_scale: q.draw_distance_scale,
+        }
+    }
 }
 
 /// Transform + material GPU resources of one draw of one entity, kept
@@ -102,14 +217,18 @@ pub(super) struct DrawCall {
 /// by `update_per_frame_uniforms` anyway; the material side is rebuilt only
 /// when `material_key` (uniforms + texture identity) changes.
 pub(super) struct CachedDrawBinds {
-    pub transform_buffer: Arc<wgpu::Buffer>,
+    /// Its slot in the cache's transform arena (#139).
+    pub transform: TransformTarget,
     pub transform_bind_group: Arc<wgpu::BindGroup>,
-    pub material_buffer: Arc<wgpu::Buffer>,
+    pub material_buffer: Arc<MaterialBuffer>,
     pub material_bind_group: Arc<wgpu::BindGroup>,
     pub material_key: u64,
     /// `extract_frame` of the last frame that used this entry; stale entries
     /// (despawned entities, swapped models) are evicted after extraction.
     pub touched: u64,
+    /// A kept entity's items hold it (#1831, `kept_draws.rs`): kept past
+    /// frames that don't touch it, until the kept record lets it go.
+    pub kept: bool,
 }
 
 /// One material's uniform buffer and bind group, shared by every draw whose
@@ -123,7 +242,7 @@ pub(super) struct CachedDrawBinds {
 /// per-frame fields (debug mode, tonemapping) are the same for every draw,
 /// so sharing it is safe.
 pub(super) struct SharedMaterial {
-    pub buffer: Arc<wgpu::Buffer>,
+    pub buffer: Arc<MaterialBuffer>,
     pub bind_group: Arc<wgpu::BindGroup>,
     pub touched: u64,
 }
@@ -133,26 +252,129 @@ pub(super) struct SharedMaterial {
 pub(super) struct DrawBindCache {
     pub draws: HashMap<(flint_core::EntityId, u32), CachedDrawBinds>,
     pub materials: HashMap<u64, SharedMaterial>,
+    /// The draws' transform uniforms, a slot each (#139).
+    pub arena: TransformArena,
+    /// Moves when the cache is emptied, which a kept entity's items
+    /// outlive (#1831): they are read afresh after it.
+    pub stamp: u64,
 }
 
 impl DrawBindCache {
     pub fn clear(&mut self) {
-        self.draws.clear();
+        for (_, entry) in self.draws.drain() {
+            entry.transform.free_in(&mut self.arena);
+        }
         self.materials.clear();
+        self.stamp = crate::cache_stamp::next();
     }
 
     /// Drop the entries and materials no draw used in `frame`.
     pub fn retain_frame(&mut self, frame: u64) {
-        self.draws.retain(|_, c| c.touched == frame);
-        self.materials.retain(|_, m| m.touched == frame);
+        let arena = &mut self.arena;
+        self.draws.retain(|_, c| {
+            let keep = c.touched == frame || c.kept;
+            if !keep {
+                c.transform.free_in(arena);
+            }
+            keep
+        });
+        // Kept a little past their last draw: a living prop's leaves flick
+        // between a few shared tints (#212), which shouldn't remake a buffer and
+        // a bind group each time one goes unused for a frame.
+        self.materials
+            .retain(|_, m| frame.saturating_sub(m.touched) < MATERIAL_GRACE_FRAMES);
+    }
+}
+
+/// Where a draw's transform uniforms are written each frame.
+#[derive(Clone)]
+pub(crate) enum TransformTarget {
+    /// A buffer of the draw's own: draws made fresh each frame (the grid,
+    /// debug overlays).
+    Own(Arc<CountedBuffer>),
+    /// A slot in the draw bind cache's arena, uploaded a page at a time
+    /// instead of a write per draw (#139).
+    Slot(ArenaSlot),
+}
+
+impl TransformTarget {
+    /// Write `uniforms` for this frame: at once into a buffer of the draw's
+    /// own, or staged in `arena` for its page's one upload.
+    fn write(&self, queue: &wgpu::Queue, arena: &mut TransformArena, uniforms: &TransformUniforms) {
+        match self {
+            TransformTarget::Own(buffer) => {
+                queue.write_buffer_counted(buffer, 0, bytemuck::bytes_of(uniforms));
+            }
+            TransformTarget::Slot(slot) => arena.stage(*slot, bytemuck::bytes_of(uniforms)),
+        }
+    }
+
+    /// Put shallow wooze's drift in the rest of the slot (#215). Only cached draws
+    /// have the room, and only they can have drift.
+    fn write_wooze(&self, arena: &mut TransformArena, wooze: &ShallowWoozeUniforms) {
+        if let TransformTarget::Slot(slot) = self {
+            arena.stage_at(
+                *slot,
+                std::mem::size_of::<TransformUniforms>(),
+                bytemuck::bytes_of(wooze),
+            );
+        }
+    }
+
+    fn free_in(&self, arena: &mut TransformArena) {
+        if let TransformTarget::Slot(slot) = self {
+            arena.free(*slot);
+        }
+    }
+}
+
+/// A material's uniform buffer, and the per-frame flags (debug mode,
+/// tonemapping) last written into it. They change only when a debug view
+/// or the HDR chain does, so they're written then and not every frame
+/// (#139).
+pub(crate) struct MaterialBuffer {
+    buffer: CountedBuffer,
+    /// `debug_mode << 32 | enable_tonemapping` as last written; `u64::MAX`
+    /// before the first frame.
+    flags: std::sync::atomic::AtomicU64,
+}
+
+impl MaterialBuffer {
+    fn new(buffer: CountedBuffer) -> Self {
+        Self {
+            buffer,
+            flags: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// Write `debug_mode` and `enable_tonemapping` (byte offsets 28 and 32:
+    /// base_color(16) + metallic(4) + roughness(4) + use_vertex_color(4))
+    /// when they differ from what's there.
+    fn write_flags(&self, queue: &wgpu::Queue, debug_mode: u32, tonemapping: u32) {
+        let want = (debug_mode as u64) << 32 | tonemapping as u64;
+        if self.flags.swap(want, std::sync::atomic::Ordering::Relaxed) != want {
+            queue.write_buffer_counted(
+                &self.buffer,
+                28,
+                bytemuck::cast_slice(&[debug_mode, tonemapping]),
+            );
+        }
+    }
+}
+
+impl std::ops::Deref for MaterialBuffer {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &wgpu::Buffer {
+        &self.buffer
     }
 }
 
 /// One uploaded procedural box, shared by every `bounds` entity with the
 /// same size/colour/wireframe (a tiled park is mostly identical boxes).
 pub(super) struct CachedBoxMesh {
-    pub vertex_buffer: Arc<wgpu::Buffer>,
-    pub index_buffer: Arc<wgpu::Buffer>,
+    pub vertex_buffer: Arc<CountedBuffer>,
+    pub index_buffer: Arc<CountedBuffer>,
     pub index_count: u32,
 }
 
@@ -164,7 +386,7 @@ pub(super) fn draw_visible(draw: &DrawCall, frustum: &crate::frustum::Frustum) -
 
 /// The world-space AABB enclosing a local AABB under `model` (column-major),
 /// by Arvo's method: exact for the transformed box, never too small.
-pub(super) fn transform_aabb(
+pub(crate) fn transform_aabb(
     model: &[[f32; 4]; 4],
     min: [f32; 3],
     max: [f32; 3],
@@ -183,7 +405,7 @@ pub(super) fn transform_aabb(
 }
 
 /// FNV-1a over a few byte slices: a cheap, stable key for the draw caches.
-pub(super) fn hash_parts(parts: &[&[u8]]) -> u64 {
+pub(crate) fn hash_parts(parts: &[&[u8]]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for b in part.iter() {
@@ -196,46 +418,8 @@ pub(super) fn hash_parts(parts: &[&[u8]]) -> u64 {
     h
 }
 
-/// One skinned draw's bone bind group, kept across frames like
-/// [`CachedDrawBinds`]. It points at the entity's own bone buffer once
-/// `update_bone_matrices` has made one, and at the asset's shared buffer
-/// before that; `from_entity` records which, so the switch rebuilds it.
-pub(super) struct CachedBoneBind {
-    pub from_entity: bool,
-    pub bind_group: Arc<wgpu::BindGroup>,
-    pub touched: u64,
-}
-
-/// The `draw_bind_cache` key bit that keeps a skinned draw's binds apart
-/// from a static draw's of the same entity and sub-mesh index.
-pub(super) const SKINNED_DRAW_KEY: u32 = 1 << 31;
-
-/// A draw call for a skinned mesh (has bone bind group). Everything in it
-/// is shared or cached: until #121 each frame made each skinned sub-mesh
-/// four buffers (two of them copies of the mesh) and three bind groups,
-/// which Firefox's WebGPU paid for in garbage collection.
-#[allow(dead_code)]
-struct SkinnedDrawCall {
-    vertex_buffer: Arc<wgpu::Buffer>,
-    index_buffer: Arc<wgpu::Buffer>,
-    index_count: u32,
-    transform_buffer: Arc<wgpu::Buffer>,
-    transform_bind_group: Arc<wgpu::BindGroup>,
-    material_buffer: Arc<wgpu::Buffer>,
-    material_bind_group: Arc<wgpu::BindGroup>,
-    bone_bind_group: Arc<wgpu::BindGroup>,
-    /// Unique-edge index buffer for wireframe debug modes (shares the
-    /// skinned vertex buffer, so the lines follow the animated pose).
-    wire_index_buffer: Option<wgpu::Buffer>,
-    wire_index_count: u32,
-    model: [[f32; 4]; 4],
-    model_inv_transpose: [[f32; 4]; 4],
-    entity_id: Option<flint_core::EntityId>,
-    blend_mode: BlendMode,
-    sort_depth: f32,
-    /// As [`DrawCall::casts_shadow`].
-    casts_shadow: bool,
-}
+/// How long a material nothing draws with stays in the cache: about 2 s.
+const MATERIAL_GRACE_FRAMES: u64 = 120;
 
 /// Configuration for creating a SceneRenderer
 pub struct RendererConfig {
@@ -246,6 +430,20 @@ pub struct RendererConfig {
     /// shadow/blit passes stay single-sample; depth consumers read a
     /// sample-0 resolve.
     pub sample_count: u32,
+    /// The render features it draws (ADR 0141, #1736), in the launcher's
+    /// package order: what the packages' makers made for this renderer
+    /// (`flint_package::render::RenderFeatures`). None: the kernel's frame.
+    pub features: Vec<Box<dyn crate::feature::RenderFeature>>,
+    /// What draws the frame as several views laid on one page (ADR 0141
+    /// section 13, #1739): the package's that registered one
+    /// (`flint_package::render::RenderFeatures::composer`). None: the
+    /// frame is one view.
+    pub composer: Option<Box<dyn crate::view_composer::ViewComposer>>,
+    /// The styles it draws with until a scene's binding brings its own
+    /// (`bind_scene`, `set_styles`): a host's base registry, the kernel's
+    /// styles and the style packages' it lists (ADR 0143 decision 5,
+    /// #1915). None: the kernel's styles alone.
+    pub styles: Option<crate::stylize::StyleRegistry>,
 }
 
 impl Default for RendererConfig {
@@ -253,180 +451,140 @@ impl Default for RendererConfig {
         Self {
             show_grid: false,
             sample_count: 1,
+            features: Vec::new(),
+            composer: None,
+            styles: None,
         }
     }
 }
 
-/// Snapshot of the runtime lighting levers (ambient hemisphere, diffuse
-/// wrap, Oren-Nayar blend, sheen). Values are the active overrides when set,
-/// else the built-in neutral defaults — suitable for seeding UI controls.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LightingLevers {
-    /// Hemisphere ambient, sky half (linear RGB)
-    pub ambient_sky: [f32; 3],
-    /// Hemisphere ambient, ground half (linear RGB)
-    pub ambient_ground: [f32; 3],
-    /// Diffuse terminator wrap (0 = physically sharp / legacy)
-    pub diffuse_wrap: f32,
-    /// Lambert → Oren-Nayar blend (0 = exact legacy shading)
-    pub oren_nayar: f32,
-    /// Charlie-sheen rim tint (linear RGB)
-    pub sheen_color: [f32; 3],
-    /// Sheen strength, 0..~0.3 (0 = exact legacy shading)
-    pub sheen_strength: f32,
-}
-
 /// Renders a FlintWorld to the screen
 pub struct SceneRenderer {
-    pipeline: RenderPipeline,
-    skinned_pipeline: Option<SkinnedPipeline>,
-    billboard_pipeline: Option<BillboardPipeline>,
-    archetype_visuals: HashMap<String, ArchetypeVisual>,
+    /// The bind group layouts every scene pipeline is made against, made once.
+    layouts: SceneLayouts,
+    /// Every pipeline that bakes in the MSAA sample count, and that count,
+    /// replaced whole by `set_msaa` (ADR 0118, #735).
+    pipelines: ScenePipelines,
+    /// The render features it draws (ADR 0141, #1736), each with its
+    /// kinds as draw-list slots.
+    features: features::FeatureSet,
+    /// Shallow wooze (#215): each entity's drift this frame, from the caller.
+    /// Its pipelines are in `pipelines`, built when the first draw needs them.
+    shallow_wooze: HashMap<flint_core::EntityId, ShallowWoozeDraw>,
+    /// The placeholder box each archetype's `bounds` draws as, from the
+    /// schemas the scene was bound with ([`SceneBinding::with_archetypes`],
+    /// #751); an archetype not here draws grey.
+    archetype_visuals: HashMap<String, flint_schema::ArchetypeVisual>,
     mesh_cache: MeshCache,
     /// Per-(entity, sub-mesh) transform/material resources reused across
     /// frames; see `CachedDrawBinds`.
     draw_bind_cache: DrawBindCache,
+    /// The frame's instanced batches of opaque statics (#1824).
+    instancing: instancing::Instancing,
+    /// Each still model entity's items from the frame before (#1831).
+    kept_draws: kept_draws::KeptDraws,
     /// Uploaded procedural boxes keyed by size/colour/wireframe.
     box_mesh_cache: HashMap<u64, CachedBoxMesh>,
     /// Bumped once per `update_from_world`; stamps cache entries.
     extract_frame: u64,
     /// Runtime meshes uploaded as ray targets, by name (ADR 0105).
-    ray_meshes: HashMap<String, Arc<flint_core::ray_mesh::RayMesh>>,
+    ray_meshes: HashMap<String, Arc<flint_geometry::ray_mesh::RayMesh>>,
+    /// Bumped whenever a runtime mesh is uploaded, removed, or made or
+    /// unmade a ray target, so a host can tell when to look again (#1222)
+    runtime_mesh_generation: u64,
     /// Where the ray targets stood at the last `update_from_world`.
-    ray_scene: Arc<flint_core::ray_mesh::RayScene>,
+    ray_scene: Arc<flint_geometry::ray_mesh::RayScene>,
     grid_draw: Option<DrawCall>,
-    entity_draws: Vec<DrawCall>,
-    skinned_entity_draws: Vec<SkinnedDrawCall>,
-    transparent_draws: Vec<DrawCall>,
-    transparent_skinned_draws: Vec<SkinnedDrawCall>,
-    /// Draws outside the camera frustum in the last `render_to`, set aside
-    /// from `entity_draws` / `transparent_draws` after the shadow pass.
-    culled_entity_draws: Vec<DrawCall>,
-    culled_transparent_draws: Vec<DrawCall>,
-    billboard_draws: Vec<crate::billboard_pipeline::BillboardDrawCall>,
+    /// The frame's draws, one list of items every pass filters (ADR 0118
+    /// decision 4, #737): static, skinned, echo, billboard, terrain and
+    /// particle draws, culled per camera by flags.
+    draws: DrawList,
     debug_state: DebugState,
     wireframe_overlay_draws: Vec<DrawCall>,
     normal_arrow_draws: Vec<DrawCall>,
     skeleton_overlay_draws: Vec<DrawCall>,
     tonemapping_enabled: bool,
-    light_buffer: wgpu::Buffer,
-    light_bind_group: wgpu::BindGroup,
-    light_uniforms: LightUniforms,
-    /// Scene-authored hemisphere ambient override (sky, ground). None keeps
-    /// the built-in default; stored so the zero-light fallback in
-    /// `extract_lights_from_world` cannot stomp it.
-    ambient_override: Option<([f32; 3], [f32; 3])>,
-    /// Scene-authored diffuse terminator wrap. Rides ambient_sky.w encoded as
-    /// (1 + wrap) so legacy writes of 1.0 decode to wrap = 0 in the shader.
-    diffuse_wrap_override: Option<f32>,
-    oren_nayar_override: Option<f32>,
-    sheen_override: Option<([f32; 3], f32)>,
+    /// The light uniforms, their bind group, and the scene's lighting
+    /// levers (ADR 0118, #736).
+    lights: lights::LightState,
     texture_cache: Option<TextureCache>,
     shadow_pass: Option<ShadowPass>,
     selected_entity: Option<flint_core::EntityId>,
-    // Skybox
-    skybox_pipeline: Option<SkyboxPipeline>,
-    skybox_uniform_buffer: Option<wgpu::Buffer>,
-    skybox_uniform_bind_group: Option<wgpu::BindGroup>,
-    skybox_texture_bind_group: Option<wgpu::BindGroup>,
-    // Terrain
-    terrain_pipeline: Option<TerrainPipeline>,
-    terrain_draws: Vec<TerrainDrawCall>,
-    terrain_material_bind_group: Option<wgpu::BindGroup>,
-    terrain_material_buffer: Option<wgpu::Buffer>,
-    terrain_total_chunks: u32,
-    terrain_visible_chunks: u32,
+    /// Each entity's children, as the last `update_from_world` saw them,
+    /// so the selection outline covers a selected entity's subtree (#602)
+    entity_children: HashMap<flint_core::EntityId, Vec<flint_core::EntityId>>,
+    /// The selection outline's pipelines and mask, made the first frame
+    /// something is selected (#602)
+    selection_outline: Option<crate::selection_outline::SelectionOutline>,
+    /// The procedural sky and the texture skybox (ADR 0118, #736).
+    sky: sky::SkyRenderer,
     camera_frustum: Option<crate::frustum::Frustum>,
-    // Grass
-    grass_pipeline: Option<GrassPipeline>,
-    grass_instance_buffer: Option<wgpu::Buffer>,
-    /// Blades drawn, for stats: read back without waiting, so a frame or
-    /// more behind (ADR 0092). The draws themselves read the GPU's count.
-    grass_instance_count: u32,
-    /// The grass compute ran for this render_to, so the draws have arguments
-    grass_drawing: bool,
-    grass_max_instances: u32,
-    grass_draw_args_buffer: Option<wgpu::Buffer>,
-    grass_count_readback: Option<GrassCountReadback>,
+    /// Draws the last `render_to` set aside by level of detail
+    lod_culled: u32,
     /// Times the frame's phases on the GPU, while timing is on (ADR 0108)
     gpu_timer: Option<crate::gpu_timer::GpuTimer>,
-    grass_compute_uniform_buffer: Option<wgpu::Buffer>,
-    grass_compute_uniform_bind_group: Option<wgpu::BindGroup>,
-    grass_compute_texture_bind_group: Option<wgpu::BindGroup>,
-    grass_compute_storage_bind_group: Option<wgpu::BindGroup>,
-    grass_render_uniform_buffer: Option<wgpu::Buffer>,
-    grass_render_uniform_bind_group: Option<wgpu::BindGroup>,
-    grass_render_instance_bind_group: Option<wgpu::BindGroup>,
-    grass_entity_buffer: Option<wgpu::Buffer>,
-    grass_entity_count: u32,
-    grass_config: Option<flint_terrain::GrassConfig>,
-    grass_terrain_offset: [f32; 3],
-    grass_terrain_width: f32,
-    grass_terrain_depth: f32,
-    grass_terrain_height_scale: f32,
-    /// Grass grows on a game's ground (ADR 0089), not a terrain's splat map.
-    grass_on_ground: bool,
-    /// A mask weight thins the field in proportion (ground only).
-    grass_scale_by_density: bool,
-    /// The ground's mask and its size in texels, kept so part of it can be
-    /// repainted in place (ADR 0093). `None` for a terrain's grass.
-    grass_mask: Option<(wgpu::Texture, u32, u32)>,
-    /// The config grew past the instance buffer; reallocate before the next dispatch.
-    grass_needs_realloc: bool,
-    /// The grass draw's own view uniforms, so it needs no terrain to borrow them from.
-    grass_transform_buffer: Option<wgpu::Buffer>,
-    grass_transform_bind_group: Option<wgpu::BindGroup>,
-    // Procedural sky (replaces the texture skybox when a `sky` component exists)
-    sky_pipeline: Option<crate::sky_pipeline::SkyPipeline>,
-    sky_uniform_buffer: Option<wgpu::Buffer>,
-    sky_uniform_bind_group: Option<wgpu::BindGroup>,
-    sky_params: crate::sky_pipeline::SkyParams,
-    sky_active: bool,
-    // Ocean
-    ocean_pipeline: Option<crate::ocean_pipeline::OceanPipeline>,
-    ocean_uniform_buffer: Option<wgpu::Buffer>,
-    ocean_uniform_bind_group: Option<wgpu::BindGroup>,
-    ocean_transform_buffer: Option<wgpu::Buffer>,
-    ocean_transform_bind_group: Option<wgpu::BindGroup>,
-    /// The sea's own body block (group 1, binding 1): its colours, full
-    /// waves, no flow (ADR 0094).
-    ocean_sea_body_buffer: Option<wgpu::Buffer>,
-    /// Water bodies a game set at run time, by its id (ADR 0094).
-    water_bodies: std::collections::BTreeMap<String, crate::water_body::GpuWaterBody>,
-    /// Water bodies from `water_body` components, by entity name, with the
-    /// component they were built from (rebuilt only when it changes). `None`
-    /// when the component didn't describe a mesh; the warning said why.
-    scene_water_bodies:
-        std::collections::BTreeMap<String, (toml::Value, Option<crate::water_body::GpuWaterBody>)>,
-    ocean_spectrum: Option<flint_core::ocean::WaveSpectrum>,
-    ocean_visuals: crate::ocean_pipeline::OceanVisuals,
-    ocean_active: bool,
-    /// Contact-foam hull: ([x, z, cos_yaw, sin_yaw], [half_x, half_z]).
-    /// None when the scene has no `ocean_contact` entity.
-    ocean_contact: Option<([f32; 4], [f32; 2])>,
-    /// (ocean_time, hull position) of the previous frame, for velocity.
-    ocean_contact_prev: Option<(f64, [f32; 3])>,
-    /// Smoothed hull velocity fed to the contact-foam churn term.
-    ocean_contact_vel: [f32; 3],
-    // Grab pass (refraction): opaque scene color+depth snapshots
-    ocean_grab_color: Option<(wgpu::Texture, wgpu::TextureView)>,
-    ocean_grab_depth: Option<(wgpu::Texture, wgpu::TextureView)>,
-    ocean_grab_size: (u32, u32),
-    ocean_grab_bind_group: Option<wgpu::BindGroup>,
-    ocean_grab_dummy_bind_group: Option<wgpu::BindGroup>,
-    ocean_grab_this_frame: bool,
-    ocean_camera_near_far: (f32, f32),
-    /// Time in seconds driving wave phases. Set by the player each frame from
-    /// the game clock — the same clock scripts see via total_time(), which is
-    /// what keeps script-side ocean_height() queries in sync with the GPU.
-    pub ocean_time: f64,
-    // Particles (ADR 0068)
-    particle_pipeline: Option<ParticlePipeline>,
-    particle_draws: Vec<ParticleDrawCall>,
-    /// Texture bind groups keyed by texture-cache name ("" = white).
-    particle_texture_bind_groups: HashMap<String, std::sync::Arc<wgpu::BindGroup>>,
-    /// Reused CPU staging for the per-frame instance upload.
-    particle_upload_scratch: Vec<flint_particles::ParticleInstance>,
+    /// The process's GPU calls as `frame_submitted` last read them, and
+    /// what the frame it ended made (#1091, `gpu_counts`).
+    gpu_calls_at: crate::gpu_counts::GpuCalls,
+    frame_gpu_calls: crate::gpu_counts::GpuCalls,
+    /// Frames submitted, and of them those that created any GPU object.
+    gpu_frames: (u64, u64),
+    /// The frame being described (#1084), only after `describe_next_frame`;
+    /// `None` costs a frame nothing (`describe.rs`)
+    frame_log: Option<Box<crate::frame_capture::FrameLog>>,
+    /// The frame being captured (#1085): its targets' copies so far. `None`
+    /// unless `capture_next_frame` asked.
+    frame_taps: Option<Box<crate::frame_taps::FrameTaps>>,
+    /// The parts a host skips or repeats by label (#1317,
+    /// `set_pass_knobs`). `None` unless a host asked: a part then asks one
+    /// `Option`.
+    pass_knobs: Option<Box<crate::pass_knobs::KnobRun>>,
+    /// A replay's per-draw GPU times (#1203): nothing unless its draw
+    /// controls name draws to time.
+    draw_times: draw_times::DrawTimes,
+    /// A replay's overdraw view of the scene pass (#1203).
+    overdraw: overdraw::Overdraw,
+    /// The view composer and each of its views (ADR 0120, ADR 0141
+    /// section 13): comic panels' page
+    views: views::ViewState,
+    /// Per-entity styles (#263): who is styled, how far, the mask and
+    /// albedo passes (ADR 0118, #736).
+    style_mask: style_mask::StyleMaskState,
+    /// The style frame's two places in the post chain (ADR 0143, #1912):
+    /// the styles' built passes and this view's styles' own textures. The
+    /// chain holds neither.
+    style_frame: style_stages::StyleFrameState,
+    /// What the composite fogs translucent draws at their own depth with
+    /// (#513): the veil's pipelines and whether this frame drew it.
+    fog_veil: fog_veil::FogVeilState,
+    /// The `style` debug view switched `mask_view` on, so it switches it off.
+    mask_view_forced: bool,
+    /// The style the `edges` view (#349) switched on itself: the one that
+    /// draws it (`StyleRegistry::debug_view`, #1982).
+    debug_view_forced: Option<&'static str>,
+    /// Whether the `edges` view has said that no style draws it (once).
+    debug_view_missing_said: bool,
+    /// The frame's look clock in seconds (`FrameInputs::look_time`, else
+    /// `time`): the sky's, the post time's and the features' (#1741: the
+    /// ocean's waves, `PrepareCx::time`). The player hands the game clock
+    /// scripts see as `total_time()`, which keeps a script's `ocean_height()`
+    /// on the drawn sea.
+    look_clock: f64,
+    /// Motion on twos (#405): who is drawn on ticks, what they last showed,
+    /// and the clock hosts stamp with [`Self::set_motion_time`].
+    motion_hold: crate::motion_hold::MotionHold,
+    /// Seconds of game time this frame stepped, for styles whose history
+    /// is a rate (ASCII's smoothing, #342): the player sets it from its
+    /// clock's `delta_time` (so it follows `--frame-step`), the viewer from
+    /// its frame time. Hosts that don't set it get 1/60, which is what a
+    /// per-frame weight always meant.
+    style_dt: f32,
+    /// The boil the last `prepare` took (#739), stamped into the config
+    /// `encode_to` draws. `None` until a host prepares a frame.
+    frame_boil: Option<flint_core::field_frame::BoilFrame>,
+    /// A split view's other side's boil (`prepare_again`), drawn by the
+    /// next `encode_again_to` only.
+    again_boil: Option<flint_core::field_frame::BoilFrame>,
     /// Editor/gizmo line overlay, drawn on top regardless of debug mode.
     debug_overlay_draws: Vec<DrawCall>,
     /// Depth-tested script lines for the next frame (ADR 0083), and the
@@ -437,22 +595,24 @@ pub struct SceneRenderer {
     world_line_pipeline: Option<crate::world_line_pipeline::WorldLinePipeline>,
     /// Main-pass clear colour (linear RGBA).
     clear_color: [f32; 4],
-    // 2D sprites
-    sprite2d_pipeline: Option<Sprite2dPipeline>,
-    sprite2d_batches: Vec<crate::sprite2d_pipeline::Sprite2dBatch>,
-    // MSAA (ADR 0058): 1 = off (default), 4 = on. Scene passes render into
-    // the MSAA color/depth targets and resolve color into the HDR buffer;
-    // depth resolves (sample 0) into the caller's depth view so every
-    // depth consumer stays single-sample and unchanged.
-    sample_count: u32,
-    msaa_color: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
-    msaa_depth: Option<(wgpu::Texture, wgpu::TextureView)>,
-    depth_resolve_pipeline: Option<wgpu::RenderPipeline>,
-    depth_resolve_layout: Option<wgpu::BindGroupLayout>,
+    /// MSAA's targets and depth resolve (ADR 0058), made the first frame
+    /// that draws at the sample count `pipelines` was built with.
+    msaa: msaa::MsaaTargets,
     // Post-processing
     postprocess_pipeline: Option<PostProcessPipeline>,
     postprocess_resources: Option<PostProcessResources>,
+    /// What's drawn: `authored_postprocess` under the quality caps.
     postprocess_config: PostProcessConfig,
+    /// What callers set (`set_post_process_config`): the scene's look, kept
+    /// whole so lifting a quality cap brings its effect back.
+    authored_postprocess: PostProcessConfig,
+    /// A fresh [`next_post_config_generation`] whenever the drawn
+    /// configuration may have changed, so a host mirroring it (scripts'
+    /// style reads, #372) copies it only then. Unique in the process, so a
+    /// rebuilt renderer never repeats an old one's.
+    post_config_generation: u64,
+    /// The quality settings in force (FlintKart#55, `set_quality`).
+    quality: crate::quality::QualitySettings,
     /// Render scale (#122): the HDR chain is this fraction of the surface on
     /// each side, 1 = the surface. `surface_size` is what the last resize
     /// gave; the chain's own size is `postprocess_resources`'.
@@ -467,1495 +627,50 @@ pub struct SceneRenderer {
     #[allow(dead_code)]
     surface_format: wgpu::TextureFormat,
     // Parallax: camera offset in world units + orthographic viewport height
-    pub camera_offset: [f32; 2],
-    pub ortho_height: f32,
-    pub aspect_ratio: f32,
-    // Bitmap font cache for ui_text rendering
-    bitmap_font_cache: HashMap<String, BitmapFont>,
-    /// Scene directory for resolving relative font/texture paths
-    pub scene_dir: Option<std::path::PathBuf>,
-    /// Time in seconds, used for grass wind animation. Set by the player before render().
-    pub grass_time: f32,
+    camera_offset: [f32; 2],
+    ortho_height: f32,
+    aspect_ratio: f32,
+    /// `ui_text` fonts by what the component named, each uploaded once
+    /// (`load_ui_font`); `None` for one that failed, warned about once.
+    bitmap_font_cache: HashMap<String, Option<BitmapFont>>,
+    /// The scope `bitmap_font_cache` was filled from. A name means another
+    /// font in another scene's folder (#312), so a load from a different
+    /// scope forgets them all first.
+    bitmap_font_scope: Option<flint_core::project::AssetScope>,
+    /// Scene directory for resolving relative font/texture paths. A host
+    /// that holds the scene's project sets it through
+    /// [`set_asset_scope`](Self::set_asset_scope).
+    scene_dir: Option<std::path::PathBuf>,
+    /// The project and folder styles search from, with the `scene_dir` it
+    /// was made for: found once a scene, not once a lookup.
+    asset_scope: std::sync::Mutex<Option<AssetScopeFor>>,
+    /// The styles this renderer draws with (#742): the built-ins until a
+    /// host binds a scene ([`bind_scene`](Self::bind_scene)) or hands it
+    /// one ([`set_styles`](Self::set_styles)). Its own, so another renderer
+    /// in the process can hold another `glow`.
+    styles: crate::stylize::StyleRegistry,
+    /// Physical pixels per logical point of the window it draws into: the
+    /// OS scale factor. Styles sized in points (ASCII cells, #265) scale by
+    /// it. Hosts with a window set it; 1 headless.
+    pixels_per_point: f32,
+    /// The clock what sways in the wind reads this frame
+    /// (`FrameInputs::sway_time`, else `time`), lent to the features (#1742).
+    sway_time: f32,
     /// Set when GPU device is lost (e.g. driver crash); skips all rendering
     device_lost: bool,
-    /// Per-entity bone matrix buffers. The `GpuSkinnedMesh` bone buffer is
-    /// shared by every entity that instances the asset, so entities playing
-    /// different clips need their own storage or the last upload wins.
-    entity_bone_buffers: HashMap<flint_core::EntityId, wgpu::Buffer>,
-    /// Bone bind groups of skinned draws, by entity and sub-mesh.
-    skinned_bone_binds: HashMap<(flint_core::EntityId, u32), CachedBoneBind>,
 }
 
 impl SceneRenderer {
+    /// A renderer for a window: the context's device, queue, surface format
+    /// and size.
     pub fn new(context: &RenderContext, config: RendererConfig) -> Self {
-        let surface_format = context.view_format;
-        // Scene geometry renders to HDR; the composite pass tonemaps to the surface.
-        let scene_format = HDR_FORMAT;
-        let sample_count = Self::resolve_sample_count(config.sample_count);
-
-        let pipeline = RenderPipeline::new(&context.device, scene_format, sample_count);
-        let archetype_visuals = Self::default_archetype_visuals();
-        let texture_cache = TextureCache::new(&context.device, &context.queue);
-
-        // Create grid draw call (only for debug/inspection modes)
-        let grid_draw = if config.show_grid {
-            let grid = create_grid_mesh(40.0, 40, [0.3, 0.3, 0.3, 0.5]);
-            Some(Self::create_draw_call(
-                &context.device,
-                &pipeline,
-                &grid,
-                true,
-                TransformUniforms::new(),
-                MaterialUniforms::procedural(),
-                &texture_cache,
-            ))
-        } else {
-            None
-        };
-
-        let shadow_pass = ShadowPass::new(&context.device, DEFAULT_SHADOW_RESOLUTION);
-
-        let light_uniforms = LightUniforms::default_scene_lights();
-        let (light_buffer, light_bind_group) =
-            Self::create_light_bind(&context.device, &pipeline, &light_uniforms, &shadow_pass);
-
-        let skinned_pipeline = SkinnedPipeline::new(
-            &context.device,
-            scene_format,
-            &pipeline.transform_bind_group_layout,
-            &pipeline.material_bind_group_layout,
-            &pipeline.light_bind_group_layout,
-            sample_count,
-        );
-
-        let billboard_pipeline =
-            BillboardPipeline::new(&context.device, scene_format, sample_count);
-        let terrain_pipeline = TerrainPipeline::new(
-            &context.device,
-            scene_format,
-            &pipeline.transform_bind_group_layout,
-            &pipeline.light_bind_group_layout,
-            sample_count,
-        );
-        let ocean_resources = Self::create_ocean_resources(
-            &context.device,
-            scene_format,
-            &pipeline.transform_bind_group_layout,
-            &pipeline.light_bind_group_layout,
-            sample_count,
-        );
-        let sky_resources = Self::create_sky_resources(&context.device, scene_format, sample_count);
-
-        // Graceful degradation: wrap in catch_unwind like the Kuwahara pipeline.
-        // If compute shaders aren't supported, grass is silently disabled.
-        let grass_pipeline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            GrassPipeline::new(
-                &context.device,
-                scene_format,
-                &pipeline.transform_bind_group_layout,
-                &pipeline.light_bind_group_layout,
-                sample_count,
-            )
-        }))
-        .unwrap_or_else(|_| {
-            tracing::warn!("Grass pipeline creation failed — grass disabled");
-            None
-        });
-
-        let particle_pipeline = ParticlePipeline::new(&context.device, scene_format, sample_count);
-        let sprite2d_pipeline = Sprite2dPipeline::new(&context.device, scene_format, sample_count);
-        let skybox_pipeline = SkyboxPipeline::new(&context.device, scene_format, sample_count);
-
-        // Create post-processing pipeline and resources
-        let postprocess_config = PostProcessConfig::default();
-        let postprocess_pipeline = PostProcessPipeline::new(
+        Self::build(
             &context.device,
             &context.queue,
-            surface_format,
-            postprocess_config.kuwahara_enabled,
-        );
-        let postprocess_resources = PostProcessResources::new(
-            &context.device,
-            context.config.width,
-            context.config.height,
-            postprocess_config.kuwahara_enabled,
-        );
-
-        Self {
-            pipeline,
-            skinned_pipeline: Some(skinned_pipeline),
-            billboard_pipeline: Some(billboard_pipeline),
-            archetype_visuals,
-            mesh_cache: MeshCache::new(),
-            draw_bind_cache: DrawBindCache::default(),
-            box_mesh_cache: HashMap::new(),
-            extract_frame: 0,
-            ray_meshes: HashMap::new(),
-            ray_scene: Arc::default(),
-            entity_bone_buffers: HashMap::new(),
-            skinned_bone_binds: HashMap::new(),
-            grid_draw,
-            entity_draws: Vec::new(),
-            skinned_entity_draws: Vec::new(),
-            transparent_draws: Vec::new(),
-            transparent_skinned_draws: Vec::new(),
-            culled_entity_draws: Vec::new(),
-            culled_transparent_draws: Vec::new(),
-            billboard_draws: Vec::new(),
-            debug_state: DebugState::default(),
-            wireframe_overlay_draws: Vec::new(),
-            normal_arrow_draws: Vec::new(),
-            skeleton_overlay_draws: Vec::new(),
-            tonemapping_enabled: true,
-            light_buffer,
-            light_bind_group,
-            light_uniforms,
-            ambient_override: None,
-            diffuse_wrap_override: None,
-            oren_nayar_override: None,
-            sheen_override: None,
-            texture_cache: Some(texture_cache),
-            shadow_pass: Some(shadow_pass),
-            selected_entity: None,
-            skybox_pipeline: Some(skybox_pipeline),
-            skybox_uniform_buffer: None,
-            skybox_uniform_bind_group: None,
-            skybox_texture_bind_group: None,
-            terrain_pipeline: Some(terrain_pipeline),
-            terrain_draws: Vec::new(),
-            terrain_material_bind_group: None,
-            terrain_material_buffer: None,
-            terrain_total_chunks: 0,
-            terrain_visible_chunks: 0,
-            camera_frustum: None,
-            grass_pipeline,
-            grass_instance_buffer: None,
-            grass_instance_count: 0,
-            grass_drawing: false,
-            grass_max_instances: 0,
-            grass_draw_args_buffer: None,
-            grass_count_readback: None,
-            gpu_timer: None,
-            grass_compute_uniform_buffer: None,
-            grass_compute_uniform_bind_group: None,
-            grass_compute_texture_bind_group: None,
-            grass_compute_storage_bind_group: None,
-            grass_render_uniform_buffer: None,
-            grass_render_uniform_bind_group: None,
-            grass_render_instance_bind_group: None,
-            grass_entity_buffer: None,
-            grass_entity_count: 0,
-            grass_config: None,
-            grass_terrain_offset: [0.0; 3],
-            grass_terrain_width: 0.0,
-            grass_terrain_depth: 0.0,
-            grass_terrain_height_scale: 0.0,
-            grass_on_ground: false,
-            grass_scale_by_density: false,
-            grass_mask: None,
-            grass_needs_realloc: false,
-            grass_transform_buffer: None,
-            grass_transform_bind_group: None,
-            sky_pipeline: sky_resources.0,
-            sky_uniform_buffer: sky_resources.1,
-            sky_uniform_bind_group: sky_resources.2,
-            sky_params: crate::sky_pipeline::SkyParams::default(),
-            sky_active: false,
-            ocean_pipeline: ocean_resources.0,
-            ocean_uniform_buffer: ocean_resources.1,
-            ocean_uniform_bind_group: ocean_resources.2,
-            ocean_transform_buffer: ocean_resources.3,
-            ocean_transform_bind_group: ocean_resources.4,
-            ocean_sea_body_buffer: ocean_resources.5,
-            water_bodies: std::collections::BTreeMap::new(),
-            scene_water_bodies: std::collections::BTreeMap::new(),
-            ocean_spectrum: None,
-            ocean_visuals: crate::ocean_pipeline::OceanVisuals::default(),
-            ocean_active: false,
-            ocean_contact: None,
-            ocean_contact_prev: None,
-            ocean_contact_vel: [0.0; 3],
-            ocean_grab_color: None,
-            ocean_grab_depth: None,
-            ocean_grab_size: (0, 0),
-            ocean_grab_bind_group: None,
-            ocean_grab_dummy_bind_group: None,
-            ocean_grab_this_frame: false,
-            ocean_camera_near_far: (0.1, 1000.0),
-            ocean_time: 0.0,
-            particle_pipeline: Some(particle_pipeline),
-            particle_draws: Vec::new(),
-            particle_texture_bind_groups: HashMap::new(),
-            particle_upload_scratch: Vec::new(),
-            debug_overlay_draws: Vec::new(),
-            world_lines: Vec::new(),
-            world_line_px_per_point: 1.0,
-            world_line_pipeline: None,
-            clear_color: DEFAULT_CLEAR_COLOR,
-            sprite2d_pipeline: Some(sprite2d_pipeline),
-            sprite2d_batches: Vec::new(),
-            sample_count,
-            msaa_color: None,
-            msaa_depth: None,
-            depth_resolve_pipeline: None,
-            depth_resolve_layout: None,
-            postprocess_pipeline: Some(postprocess_pipeline),
-            postprocess_resources: Some(postprocess_resources),
-            postprocess_config,
-            render_scale: 1.0,
-            surface_size: (context.config.width, context.config.height),
-            scaled_depth: None,
-            depth_upscale: None,
-            ground_fog: None,
-            surface_format,
-            camera_offset: [0.0, 0.0],
-            ortho_height: 10.0,
-            aspect_ratio: 16.0 / 9.0,
-            bitmap_font_cache: HashMap::new(),
-            scene_dir: None,
-            grass_time: 0.0,
-            device_lost: false,
-        }
-    }
-
-    /// Create the procedural sky pipeline + uniform buffer/bind group.
-    /// catch_unwind so shader failures degrade to "texture skybox only".
-    fn create_sky_resources(
-        device: &wgpu::Device,
-        scene_format: wgpu::TextureFormat,
-        sample_count: u32,
-    ) -> (
-        Option<crate::sky_pipeline::SkyPipeline>,
-        Option<wgpu::Buffer>,
-        Option<wgpu::BindGroup>,
-    ) {
-        let pipeline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::sky_pipeline::SkyPipeline::new(device, scene_format, sample_count)
-        }));
-        let pipeline = match pipeline {
-            Ok(p) => p,
-            Err(_) => {
-                tracing::warn!("Sky pipeline creation failed — procedural sky disabled");
-                return (None, None, None);
-            }
-        };
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Sky Uniform Buffer"),
-            size: std::mem::size_of::<crate::sky_pipeline::SkyUniformsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &pipeline.uniform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-            label: Some("Sky Uniform Bind Group"),
-        });
-        (Some(pipeline), Some(buffer), Some(bind_group))
-    }
-
-    /// Create the ocean pipeline plus its uniform/transform buffers and bind
-    /// groups. Wrapped in catch_unwind like grass so shader-compilation
-    /// failures degrade to "no ocean" instead of crashing the renderer.
-    #[allow(clippy::type_complexity)]
-    fn create_ocean_resources(
-        device: &wgpu::Device,
-        scene_format: wgpu::TextureFormat,
-        transform_layout: &wgpu::BindGroupLayout,
-        light_layout: &wgpu::BindGroupLayout,
-        sample_count: u32,
-    ) -> (
-        Option<crate::ocean_pipeline::OceanPipeline>,
-        Option<wgpu::Buffer>,
-        Option<wgpu::BindGroup>,
-        Option<wgpu::Buffer>,
-        Option<wgpu::BindGroup>,
-        Option<wgpu::Buffer>,
-    ) {
-        let pipeline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::ocean_pipeline::OceanPipeline::new(
-                device,
-                scene_format,
-                transform_layout,
-                light_layout,
-                sample_count,
-            )
-        }));
-        let pipeline = match pipeline {
-            Ok(p) => p,
-            Err(_) => {
-                tracing::warn!("Ocean pipeline creation failed — ocean disabled");
-                return (None, None, None, None, None, None);
-            }
-        };
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Ocean Uniform Buffer"),
-            size: std::mem::size_of::<crate::ocean_pipeline::OceanUniformsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let sea_body_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Ocean Sea Body Buffer"),
-            size: std::mem::size_of::<crate::water_body::WaterBodyUniformsGpu>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &pipeline.ocean_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: sea_body_buffer.as_entire_binding(),
-                },
-            ],
-            label: Some("Ocean Uniform Bind Group"),
-        });
-
-        let transform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Ocean Transform Buffer"),
-            size: std::mem::size_of::<TransformUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let transform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: transform_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: transform_buffer.as_entire_binding(),
-            }],
-            label: Some("Ocean Transform Bind Group"),
-        });
-
-        (
-            Some(pipeline),
-            Some(uniform_buffer),
-            Some(uniform_bind_group),
-            Some(transform_buffer),
-            Some(transform_bind_group),
-            Some(sea_body_buffer),
+            context.view_format,
+            (context.config.width, context.config.height),
+            config,
         )
-    }
-
-    /// Create the placeholder group-3 bind group (1x1 textures) so the ocean
-    /// can always bind group 3 even when the grab pass didn't run.
-    fn ensure_ocean_grab_dummy(&mut self, device: &wgpu::Device) {
-        if self.ocean_grab_dummy_bind_group.is_some() {
-            return;
-        }
-        let Some(op) = &self.ocean_pipeline else {
-            return;
-        };
-        let dummy_color = crate::ocean_pipeline::create_dummy_grab_texture(
-            device,
-            HDR_FORMAT,
-            "Ocean Grab Dummy Color",
-        );
-        let dummy_depth = crate::ocean_pipeline::create_dummy_grab_texture(
-            device,
-            wgpu::TextureFormat::R32Float,
-            "Ocean Grab Dummy Depth",
-        );
-        let cv = dummy_color.create_view(&Default::default());
-        let dv = dummy_depth.create_view(&Default::default());
-        self.ocean_grab_dummy_bind_group =
-            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                layout: &op.grab_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&cv),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dv),
-                    },
-                ],
-                label: Some("Ocean Grab Dummy Bind Group"),
-            }));
-    }
-
-    /// Ensure grab-pass textures + bind groups exist at the given size.
-    /// Called only on the ocean+postprocess path; cheap when size unchanged.
-    fn ensure_ocean_grab_resources(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        self.ensure_ocean_grab_dummy(device);
-        let Some(op) = &self.ocean_pipeline else {
-            return;
-        };
-
-        if self.ocean_grab_size == (width, height) && self.ocean_grab_bind_group.is_some() {
-            return;
-        }
-
-        let make = |format: wgpu::TextureFormat, label: &str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let view = tex.create_view(&Default::default());
-            (tex, view)
-        };
-        let color = make(HDR_FORMAT, "Ocean Grab Color");
-        let depth = make(wgpu::TextureFormat::R32Float, "Ocean Grab Depth");
-
-        self.ocean_grab_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &op.grab_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&color.1),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&depth.1),
-                },
-            ],
-            label: Some("Ocean Grab Bind Group"),
-        }));
-        self.ocean_grab_color = Some(color);
-        self.ocean_grab_depth = Some(depth);
-        self.ocean_grab_size = (width, height);
-    }
-
-    /// Load terrain chunks and create GPU resources for terrain rendering.
-    pub fn load_terrain(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        chunks: &[flint_terrain::TerrainChunk],
-        transform: &Transform,
-        texture_tile: f32,
-        metallic: f32,
-        roughness: f32,
-        splat_path: &str,
-        layer_paths: &[String; 4],
-        scene_dir: &Path,
-    ) {
-        let tp = match &self.terrain_pipeline {
-            Some(tp) => tp,
-            None => return,
-        };
-
-        // Load textures into texture cache
-        let tc = match &mut self.texture_cache {
-            Some(tc) => tc,
-            None => return,
-        };
-
-        // Load splat map
-        if !splat_path.is_empty() {
-            let path = scene_dir.join(splat_path);
-            if vfs::exists(&path) {
-                let _ = tc.load_file(device, queue, "terrain_splat", &path);
-            }
-        }
-
-        // Load layer textures
-        for (i, layer_path) in layer_paths.iter().enumerate() {
-            if !layer_path.is_empty() {
-                let path = scene_dir.join(layer_path);
-                if vfs::exists(&path) {
-                    let name = format!("terrain_layer{}", i);
-                    let _ = tc.load_file(device, queue, &name, &path);
-                }
-            }
-        }
-
-        // Get texture references (fallback to white)
-        let tc = self.texture_cache.as_ref().unwrap();
-
-        let splat_tex = tc.get("terrain_splat").unwrap_or(&tc.default_white);
-        let layer0_tex = tc.get("terrain_layer0").unwrap_or(&tc.default_white);
-        let layer1_tex = tc.get("terrain_layer1").unwrap_or(&tc.default_white);
-        let layer2_tex = tc.get("terrain_layer2").unwrap_or(&tc.default_white);
-        let layer3_tex = tc.get("terrain_layer3").unwrap_or(&tc.default_white);
-
-        // Create terrain uniform buffer
-        let terrain_uniforms = TerrainUniforms {
-            texture_tile,
-            metallic,
-            roughness,
-            enable_tonemapping: 0, // Will be updated per-frame
-        };
-
-        let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Terrain Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[terrain_uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        // Create material bind group (shared across all terrain chunks)
-        let material_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &tp.material_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: material_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&splat_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&splat_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&layer0_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&layer0_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&layer1_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&layer1_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&layer2_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(&layer2_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&layer3_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&layer3_tex.sampler),
-                },
-            ],
-            label: Some("Terrain Material Bind Group"),
-        });
-
-        self.terrain_material_buffer = Some(material_buffer);
-        self.terrain_material_bind_group = Some(material_bind_group);
-
-        // Create per-chunk draw calls
-        self.terrain_draws.clear();
-        self.terrain_total_chunks = chunks.len() as u32;
-
-        let model = transform.to_matrix();
-        let model_inv_transpose = mat4_inv_transpose(&model);
-
-        let tx = model[3][0];
-        let ty = model[3][1];
-        let tz = model[3][2];
-
-        for chunk in chunks {
-            // Build Vertex array from chunk data
-            let vertices: Vec<crate::primitives::Vertex> = (0..chunk.positions.len())
-                .map(|i| crate::primitives::Vertex {
-                    position: chunk.positions[i],
-                    normal: chunk.normals[i],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    uv: chunk.uvs[i],
-                })
-                .collect();
-
-            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Terrain Chunk Vertex Buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Terrain Chunk Index Buffer"),
-                contents: bytemuck::cast_slice(&chunk.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
-            let transform_uniforms = TransformUniforms {
-                view_proj: [[0.0; 4]; 4], // Updated per frame
-                model,
-                model_inv_transpose,
-                camera_pos: [0.0; 3],
-                _pad: 0.0,
-            };
-
-            let transform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Terrain Chunk Transform Buffer"),
-                contents: bytemuck::cast_slice(&[transform_uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
-            let transform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                layout: &self.pipeline.transform_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: transform_buffer.as_entire_binding(),
-                }],
-                label: Some("Terrain Chunk Transform Bind Group"),
-            });
-
-            self.terrain_draws.push(TerrainDrawCall {
-                vertex_buffer,
-                index_buffer,
-                index_count: chunk.indices.len() as u32,
-                transform_buffer,
-                transform_bind_group,
-                model,
-                model_inv_transpose,
-                aabb_min: [
-                    chunk.aabb_min[0] + tx,
-                    chunk.aabb_min[1] + ty,
-                    chunk.aabb_min[2] + tz,
-                ],
-                aabb_max: [
-                    chunk.aabb_max[0] + tx,
-                    chunk.aabb_max[1] + ty,
-                    chunk.aabb_max[2] + tz,
-                ],
-            });
-        }
-
-        tracing::info!(
-            "Loaded {} terrain chunks ({} draw calls)",
-            chunks.len(),
-            self.terrain_draws.len()
-        );
-    }
-
-    /// Reload only the terrain geometry (vertex/index buffers) without rebuilding
-    /// the material bind group. Used for brush sculpting where only the mesh changes.
-    pub fn reload_terrain_geometry(
-        &mut self,
-        device: &wgpu::Device,
-        chunks: &[flint_terrain::TerrainChunk],
-        transform: &Transform,
-    ) {
-        // Keep existing material bind group and buffer
-        self.terrain_draws.clear();
-
-        let model = transform.to_matrix();
-        let model_inv_transpose = mat4_inv_transpose(&model);
-
-        let tx = model[3][0];
-        let ty = model[3][1];
-        let tz = model[3][2];
-
-        for chunk in chunks {
-            let vertices: Vec<crate::primitives::Vertex> = (0..chunk.positions.len())
-                .map(|i| crate::primitives::Vertex {
-                    position: chunk.positions[i],
-                    normal: chunk.normals[i],
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    uv: chunk.uvs[i],
-                })
-                .collect();
-
-            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Terrain Chunk Vertex Buffer"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Terrain Chunk Index Buffer"),
-                contents: bytemuck::cast_slice(&chunk.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
-            let transform_uniforms = TransformUniforms {
-                view_proj: [[0.0; 4]; 4],
-                model,
-                model_inv_transpose,
-                camera_pos: [0.0; 3],
-                _pad: 0.0,
-            };
-
-            let transform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Terrain Chunk Transform Buffer"),
-                contents: bytemuck::cast_slice(&[transform_uniforms]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
-            let transform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                layout: &self.pipeline.transform_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: transform_buffer.as_entire_binding(),
-                }],
-                label: Some("Terrain Chunk Transform Bind Group"),
-            });
-
-            self.terrain_draws.push(TerrainDrawCall {
-                vertex_buffer,
-                index_buffer,
-                index_count: chunk.indices.len() as u32,
-                transform_buffer,
-                transform_bind_group,
-                model,
-                model_inv_transpose,
-                aabb_min: [
-                    chunk.aabb_min[0] + tx,
-                    chunk.aabb_min[1] + ty,
-                    chunk.aabb_min[2] + tz,
-                ],
-                aabb_max: [
-                    chunk.aabb_max[0] + tx,
-                    chunk.aabb_max[1] + ty,
-                    chunk.aabb_max[2] + tz,
-                ],
-            });
-        }
-    }
-
-    /// Load terrain from raw data (heightmap-generated chunks + raw splat RGBA).
-    /// Like `load_terrain()` but accepts raw splat data instead of a file path.
-    pub fn load_terrain_from_data(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        chunks: &[flint_terrain::TerrainChunk],
-        transform: &Transform,
-        texture_tile: f32,
-        metallic: f32,
-        roughness: f32,
-        splat_data: &[u8],
-        splat_res: u32,
-        layer_paths: &[String; 4],
-        spec_dir: &Path,
-    ) {
-        let tp = match &self.terrain_pipeline {
-            Some(tp) => tp,
-            None => return,
-        };
-
-        // Load textures into texture cache
-        let tc = match &mut self.texture_cache {
-            Some(tc) => tc,
-            None => return,
-        };
-
-        // Upload splat map from raw data
-        tc.remove_texture("terrain_splat");
-        let _ = tc.upload_rgba(
-            device,
-            queue,
-            "terrain_splat",
-            splat_res,
-            splat_res,
-            splat_data,
-            false,
-        );
-
-        // Load layer textures
-        for (i, layer_path) in layer_paths.iter().enumerate() {
-            if !layer_path.is_empty() {
-                let name = format!("terrain_layer{}", i);
-                tc.remove_texture(&name);
-                let path = spec_dir.join(layer_path);
-                if vfs::exists(&path) {
-                    let _ = tc.load_file(device, queue, &name, &path);
-                }
-            }
-        }
-
-        // Get texture references (fallback to white)
-        let tc = self.texture_cache.as_ref().unwrap();
-
-        let splat_tex = tc.get("terrain_splat").unwrap_or(&tc.default_white);
-        let layer0_tex = tc.get("terrain_layer0").unwrap_or(&tc.default_white);
-        let layer1_tex = tc.get("terrain_layer1").unwrap_or(&tc.default_white);
-        let layer2_tex = tc.get("terrain_layer2").unwrap_or(&tc.default_white);
-        let layer3_tex = tc.get("terrain_layer3").unwrap_or(&tc.default_white);
-
-        // Create terrain uniform buffer
-        let terrain_uniforms = TerrainUniforms {
-            texture_tile,
-            metallic,
-            roughness,
-            enable_tonemapping: 0,
-        };
-
-        let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Terrain Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[terrain_uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let material_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &tp.material_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: material_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&splat_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&splat_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&layer0_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&layer0_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&layer1_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&layer1_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(&layer2_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::Sampler(&layer2_tex.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&layer3_tex.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::Sampler(&layer3_tex.sampler),
-                },
-            ],
-            label: Some("Terrain Material Bind Group"),
-        });
-
-        self.terrain_material_buffer = Some(material_buffer);
-        self.terrain_material_bind_group = Some(material_bind_group);
-
-        // Build chunk draw calls
-        self.terrain_total_chunks = chunks.len() as u32;
-        self.reload_terrain_geometry(device, chunks, transform);
-    }
-
-    /// Clear terrain draw calls (for scene transitions)
-    pub fn clear_terrain(&mut self) {
-        self.terrain_draws.clear();
-        self.terrain_material_bind_group = None;
-        self.terrain_material_buffer = None;
-    }
-
-    /// Initialize grass GPU resources for the loaded terrain.
-    /// Call after load_terrain() when grass is enabled.
-    #[allow(clippy::too_many_arguments)]
-    pub fn load_grass(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        config: &flint_terrain::GrassConfig,
-        heightmap_data: &[f32],
-        heightmap_width: u32,
-        heightmap_depth: u32,
-        splat_data: &[u8],
-        splat_width: u32,
-        splat_height: u32,
-        terrain_offset: [f32; 3],
-        terrain_width: f32,
-        terrain_depth: f32,
-        height_scale: f32,
-    ) {
-        if self.grass_pipeline.is_none() {
-            return;
-        }
-        let (_, hm_view) = upload_grass_texture(
-            device,
-            queue,
-            "Grass Heightmap Texture",
-            wgpu::TextureFormat::R32Float,
-            bytemuck::cast_slice(heightmap_data),
-            4,
-            heightmap_width,
-            heightmap_depth,
-        );
-        let (_, splat_view) = upload_grass_texture(
-            device,
-            queue,
-            "Grass Splat Texture",
-            wgpu::TextureFormat::Rgba8Unorm,
-            splat_data,
-            4,
-            splat_width,
-            splat_height,
-        );
-        self.install_grass(
-            device,
-            config,
-            &hm_view,
-            &splat_view,
-            terrain_offset,
-            terrain_width,
-            terrain_depth,
-            height_scale,
-            None,
-        );
-    }
-
-    /// Grow grass on a game's own ground instead of a Flint terrain
-    /// (ADR 0089): a density mask and a height over a world rectangle.
-    ///
-    /// Replaces whatever grass is loaded, a terrain's included, and can be
-    /// called again whenever the ground changes. `config` is used as for a
-    /// terrain, except that `density_layer` and `density_source` don't
-    /// apply: the mask is the density. Does nothing, and returns `Ok`, when
-    /// the device has no compute grass (see `has_grass_pipeline`).
-    pub fn set_grass_ground(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        config: &flint_terrain::GrassConfig,
-        ground: &GrassGround,
-    ) -> Result<(), String> {
-        ground.validate()?;
-        if self.grass_pipeline.is_none() {
-            return Ok(());
-        }
-        let flat;
-        let (heights, hm_w, hm_d) = match ground.height {
-            GrassHeight::Flat(y) => {
-                flat = [y];
-                (&flat[..], 1, 1)
-            }
-            GrassHeight::Map {
-                heights,
-                width,
-                depth,
-            } => (heights, width, depth),
-        };
-        let (_, hm_view) = upload_grass_texture(
-            device,
-            queue,
-            "Grass Ground Height Texture",
-            wgpu::TextureFormat::R32Float,
-            bytemuck::cast_slice(heights),
-            4,
-            hm_w,
-            hm_d,
-        );
-        let (mask, mask_view) = upload_grass_texture(
-            device,
-            queue,
-            "Grass Ground Mask Texture",
-            wgpu::TextureFormat::R8Unorm,
-            ground.mask,
-            1,
-            ground.mask_width,
-            ground.mask_height,
-        );
-        // The heights are world y: offset 0, scale 1.
-        self.install_grass(
-            device,
-            config,
-            &hm_view,
-            &mask_view,
-            [ground.origin[0], 0.0, ground.origin[1]],
-            ground.size[0],
-            ground.size[1],
-            1.0,
-            Some(ground.scale_by_mask),
-        );
-        self.grass_mask = Some((mask, ground.mask_width, ground.mask_height));
-        Ok(())
-    }
-
-    /// Repaint part of the grass ground's mask in place (ADR 0093): the
-    /// `width × height` texels at (`x`, `y`), from `bytes` (one a texel,
-    /// row by row toward +Z). The buffers and bind groups stay as they
-    /// are, so a small clearing costs a small upload, not a reinstall.
-    ///
-    /// Errs when no ground was set with `set_grass_ground` (a terrain's
-    /// grass has no mask to repaint), or when the rectangle runs off the
-    /// mask or `bytes` is the wrong length. On a device with no compute
-    /// grass it does nothing, as `set_grass_ground` does.
-    pub fn update_grass_mask(
-        &mut self,
-        queue: &wgpu::Queue,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-        bytes: &[u8],
-    ) -> Result<(), String> {
-        if self.grass_pipeline.is_none() {
-            return Ok(());
-        }
-        let Some((mask, mask_width, mask_height)) = &self.grass_mask else {
-            return Err("no grass ground to repaint: set one with set_grass_ground".into());
-        };
-        check_grass_mask_patch(*mask_width, *mask_height, x, y, width, height, bytes.len())?;
-        if width == 0 || height == 0 {
-            return Ok(());
-        }
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: mask,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Ok(())
-    }
-
-    /// Whether this device runs the compute grass at all.
-    pub fn has_grass_pipeline(&self) -> bool {
-        self.grass_pipeline.is_some()
-    }
-
-    /// Build the grass buffers and bind groups over ground textures already
-    /// uploaded. `ground` is `None` for a terrain (its splat layer is the
-    /// density), or `Some(scale_by_mask)` for a game's R8 mask.
-    #[allow(clippy::too_many_arguments)]
-    fn install_grass(
-        &mut self,
-        device: &wgpu::Device,
-        config: &flint_terrain::GrassConfig,
-        hm_view: &wgpu::TextureView,
-        splat_view: &wgpu::TextureView,
-        terrain_offset: [f32; 3],
-        terrain_width: f32,
-        terrain_depth: f32,
-        height_scale: f32,
-        ground: Option<bool>,
-    ) {
-        let grass_pipeline = match &self.grass_pipeline {
-            Some(p) => p,
-            None => return,
-        };
-
-        let max_instances = config.instance_capacity(terrain_width, terrain_depth);
-        let instance_buffer_size =
-            (max_instances as u64) * std::mem::size_of::<GrassInstanceGpu>() as u64;
-
-        // Instance storage buffer (compute writes, render reads)
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Grass Instance Buffer"),
-            size: instance_buffer_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        // Indirect draw arguments; the compute pass counts blades into them (ADR 0092)
-        let counter_buffer = create_grass_draw_args_buffer(device);
-
-        // Compute uniform buffer
-        let compute_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Grass Compute Uniform Buffer"),
-            size: std::mem::size_of::<GrassComputeUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let compute_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.compute_uniform_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: compute_uniform_buffer.as_entire_binding(),
-            }],
-            label: Some("Grass Compute Uniform Bind Group"),
-        });
-
-        // Heightmap uses nearest (non-filtering) sampler since R32Float is not filterable
-        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Grass Nearest Sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Grass Linear Sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let compute_texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.compute_texture_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(hm_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(splat_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
-                },
-            ],
-            label: Some("Grass Compute Texture Bind Group"),
-        });
-
-        let compute_storage_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.compute_storage_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: counter_buffer.as_entire_binding(),
-                },
-            ],
-            label: Some("Grass Compute Storage Bind Group"),
-        });
-
-        // Render uniform buffer
-        let render_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Grass Render Uniform Buffer"),
-            size: std::mem::size_of::<GrassRenderUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let render_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.render_grass_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: render_uniform_buffer.as_entire_binding(),
-            }],
-            label: Some("Grass Render Uniform Bind Group"),
-        });
-
-        // Entity positions buffer
-        let entity_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Grass Entity Buffer"),
-            size: (MAX_GRASS_ENTITIES * std::mem::size_of::<GrassEntityPosition>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let render_instance_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.render_instance_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: entity_buffer.as_entire_binding(),
-                },
-            ],
-            label: Some("Grass Render Instance Bind Group"),
-        });
-
-        // Store everything
-        self.grass_instance_buffer = Some(instance_buffer);
-        self.grass_instance_count = 0;
-        self.grass_max_instances = max_instances;
-        self.grass_draw_args_buffer = Some(counter_buffer);
-        self.grass_count_readback = Some(GrassCountReadback::new(device));
-        self.grass_compute_uniform_buffer = Some(compute_uniform_buffer);
-        self.grass_compute_uniform_bind_group = Some(compute_uniform_bind_group);
-        self.grass_compute_texture_bind_group = Some(compute_texture_bind_group);
-        self.grass_compute_storage_bind_group = Some(compute_storage_bind_group);
-        self.grass_render_uniform_buffer = Some(render_uniform_buffer);
-        self.grass_render_uniform_bind_group = Some(render_uniform_bind_group);
-        self.grass_render_instance_bind_group = Some(render_instance_bind_group);
-        self.grass_entity_buffer = Some(entity_buffer);
-        self.grass_config = Some(config.clone());
-        self.grass_terrain_offset = terrain_offset;
-        self.grass_terrain_width = terrain_width;
-        self.grass_terrain_depth = terrain_depth;
-        self.grass_terrain_height_scale = height_scale;
-        self.grass_on_ground = ground.is_some();
-        self.grass_scale_by_density = ground.unwrap_or(false);
-        self.grass_mask = None;
-        self.grass_needs_realloc = false;
-        if self.grass_transform_bind_group.is_none() {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Grass Transform Buffer"),
-                size: std::mem::size_of::<TransformUniforms>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                layout: &self.pipeline.transform_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-                label: Some("Grass Transform Bind Group"),
-            });
-            self.grass_transform_buffer = Some(buffer);
-            self.grass_transform_bind_group = Some(bind_group);
-        }
-
-        tracing::info!(
-            "Grass loaded: max {} instances, {:.1}MB buffer",
-            max_instances,
-            instance_buffer_size as f64 / (1024.0 * 1024.0)
-        );
-    }
-
-    /// Clear all grass GPU resources.
-    pub fn unload_grass(&mut self) {
-        self.grass_instance_buffer = None;
-        self.grass_instance_count = 0;
-        self.grass_max_instances = 0;
-        self.grass_draw_args_buffer = None;
-        self.grass_count_readback = None;
-        self.grass_compute_uniform_buffer = None;
-        self.grass_compute_uniform_bind_group = None;
-        self.grass_compute_texture_bind_group = None;
-        self.grass_compute_storage_bind_group = None;
-        self.grass_render_uniform_buffer = None;
-        self.grass_render_uniform_bind_group = None;
-        self.grass_render_instance_bind_group = None;
-        self.grass_entity_buffer = None;
-        self.grass_entity_count = 0;
-        self.grass_config = None;
-        self.grass_on_ground = false;
-        self.grass_scale_by_density = false;
-        self.grass_mask = None;
-        self.grass_needs_realloc = false;
-    }
-
-    /// The blades the grass's last compute pass kept, read back from the
-    /// GPU (ADR 0098). It waits for the GPU, so it's for tests and tools,
-    /// never for a frame. Empty with no grass loaded.
-    pub fn read_grass_blades(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Vec<GrassInstanceGpu> {
-        let (Some(instances), Some(args)) =
-            (&self.grass_instance_buffer, &self.grass_draw_args_buffer)
-        else {
-            return Vec::new();
-        };
-        let read = |buffer: &wgpu::Buffer, offset: u64, size: u64| -> Vec<u8> {
-            let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Grass Blade Read-back"),
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, size);
-            queue.submit([encoder.finish()]);
-            staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            device.poll(wgpu::Maintain::Wait);
-            let bytes = staging.slice(..).get_mapped_range().to_vec();
-            staging.unmap();
-            bytes
-        };
-        let count = read(args, GrassDrawArgs::INSTANCE_COUNT_OFFSET, 4);
-        let count = u32::from_le_bytes([count[0], count[1], count[2], count[3]])
-            .min(self.grass_max_instances);
-        if count == 0 {
-            return Vec::new();
-        }
-        let stride = std::mem::size_of::<GrassInstanceGpu>();
-        read(instances, 0, count as u64 * stride as u64)
-            .chunks_exact(stride)
-            .map(bytemuck::pod_read_unaligned)
-            .collect()
-    }
-
-    /// Update grass config without buffer reallocation.
-    /// Compute and render passes read `grass_config` fresh each frame to build
-    /// uniforms, so changes take effect on the next `render()` call.
-    /// If the new config needs more instances than the buffer holds (a
-    /// higher density or a longer `max_distance`), the buffer is
-    /// reallocated before the next dispatch.
-    pub fn set_grass_config(&mut self, config: flint_terrain::GrassConfig) {
-        let capacity = config.instance_capacity(self.grass_terrain_width, self.grass_terrain_depth);
-        if self.grass_instance_buffer.is_some() && capacity > self.grass_max_instances {
-            self.grass_needs_realloc = true;
-        }
-        self.grass_config = Some(config);
-    }
-
-    /// Reallocate the grass instance buffer for a new density value,
-    /// reusing existing heightmap/splat GPU textures.
-    /// Call this when `GrassConfig.density` changes (affects buffer capacity).
-    pub fn reload_grass_config(
-        &mut self,
-        device: &wgpu::Device,
-        config: flint_terrain::GrassConfig,
-    ) {
-        let grass_pipeline = match &self.grass_pipeline {
-            Some(p) => p,
-            None => return,
-        };
-
-        let max_instances =
-            config.instance_capacity(self.grass_terrain_width, self.grass_terrain_depth);
-        let instance_buffer_size =
-            (max_instances as u64) * std::mem::size_of::<GrassInstanceGpu>() as u64;
-
-        // Reallocate instance buffer
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Grass Instance Buffer"),
-            size: instance_buffer_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        // Indirect draw arguments; the compute pass counts blades into them (ADR 0092)
-        let counter_buffer = create_grass_draw_args_buffer(device);
-
-        // Recreate compute storage bind group (binds instance buffer at binding 0)
-        let compute_storage_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.compute_storage_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: counter_buffer.as_entire_binding(),
-                },
-            ],
-            label: Some("Grass Compute Storage Bind Group"),
-        });
-
-        // Recreate render instance bind group (binds instance buffer at binding 0)
-        let entity_buffer = self
-            .grass_entity_buffer
-            .as_ref()
-            .expect("grass entity buffer");
-        let render_instance_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &grass_pipeline.render_instance_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: instance_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: entity_buffer.as_entire_binding(),
-                },
-            ],
-            label: Some("Grass Render Instance Bind Group"),
-        });
-
-        // Update stored state
-        // Note: grass_compute_texture_bind_group, compute_uniform_bind_group,
-        // render_uniform_bind_group, and entity_buffer are intentionally NOT
-        // recreated — they don't reference the instance buffer.
-        self.grass_instance_buffer = Some(instance_buffer);
-        self.grass_instance_count = 0;
-        self.grass_max_instances = max_instances;
-        self.grass_draw_args_buffer = Some(counter_buffer);
-        self.grass_count_readback = Some(GrassCountReadback::new(device));
-        self.grass_compute_storage_bind_group = Some(compute_storage_bind_group);
-        self.grass_render_instance_bind_group = Some(render_instance_bind_group);
-        self.grass_config = Some(config);
-        self.grass_needs_realloc = false;
-
-        tracing::info!(
-            "Grass reloaded: max {} instances, {:.1}MB buffer",
-            max_instances,
-            instance_buffer_size as f64 / (1024.0 * 1024.0)
-        );
-    }
-
-    /// Read-only access to the current grass config (if loaded).
-    pub fn grass_config(&self) -> Option<&flint_terrain::GrassConfig> {
-        self.grass_config.as_ref()
-    }
-
-    /// Update entity positions for grass bend-on-contact.
-    /// Also updates entity_count in the render uniform buffer.
-    pub fn update_grass_entities(
-        &mut self,
-        queue: &wgpu::Queue,
-        positions: &[GrassEntityPosition],
-    ) {
-        let count = positions.len().min(MAX_GRASS_ENTITIES);
-        self.grass_entity_count = count as u32;
-        if let Some(buf) = &self.grass_entity_buffer {
-            if count > 0 {
-                queue.write_buffer(buf, 0, bytemuck::cast_slice(&positions[..count]));
-            }
-        }
-        // Note: entity_count is written to the render uniform buffer in dispatch_grass_compute,
-        // which uses self.grass_entity_count to preserve the value set here.
-    }
-
-    /// Get an immutable reference to the texture cache.
-    pub fn texture_cache(&self) -> Option<&TextureCache> {
-        self.texture_cache.as_ref()
-    }
-
-    /// Clear all model/mesh data so a new model can be loaded cleanly.
-    /// Used by the preview command when drag-and-dropping a replacement model.
-    pub fn clear_model_data(&mut self) {
-        self.mesh_cache.clear();
-        self.draw_bind_cache.clear();
-        self.skinned_bone_binds.clear();
-        self.box_mesh_cache.clear();
-        if let Some(tc) = &mut self.texture_cache {
-            tc.clear_user_textures();
-        }
-        self.entity_draws.clear();
-        self.skinned_entity_draws.clear();
-        self.transparent_draws.clear();
-        self.transparent_skinned_draws.clear();
-        self.culled_entity_draws.clear();
-        self.culled_transparent_draws.clear();
-        self.billboard_draws.clear();
-        self.sprite2d_batches.clear();
-        self.wireframe_overlay_draws.clear();
-        self.normal_arrow_draws.clear();
-        self.skeleton_overlay_draws.clear();
-        self.debug_overlay_draws.clear();
-        self.particle_draws.clear();
-        self.particle_texture_bind_groups.clear();
-        self.bitmap_font_cache.clear();
     }
 
     /// Create a renderer for headless (offscreen) use with explicit device and format
@@ -1967,13 +682,40 @@ impl SceneRenderer {
         height: u32,
         config: RendererConfig,
     ) -> Self {
-        let surface_format = format;
-        // Scene geometry renders to HDR; composite tonemaps to the readback surface.
+        Self::build(device, queue, format, (width, height), config)
+    }
+
+    /// The one constructor body (ADR 0118, #736): `surface_format` is what
+    /// the composite pass writes, `size` that surface's size in pixels.
+    fn build(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        size: (u32, u32),
+        config: RendererConfig,
+    ) -> Self {
+        // Scene geometry renders to HDR; the composite pass tonemaps to the
+        // surface (a window's, or the headless readback target).
         let scene_format = HDR_FORMAT;
         let sample_count = Self::resolve_sample_count(config.sample_count);
 
-        let pipeline = RenderPipeline::new(device, scene_format, sample_count);
-        let archetype_visuals = Self::default_archetype_visuals();
+        let layouts = SceneLayouts::new(device);
+        // The features before the first pipeline: `ScenePipelines::build`
+        // builds theirs too (ADR 0141 section 5)
+        let mut features = features::FeatureSet::new(config.features);
+        let pipelines = ScenePipelines::build(
+            device,
+            scene_format,
+            sample_count,
+            &layouts,
+            Present::NEW,
+            &mut features,
+        );
+        let mut draws = DrawList::default();
+        if !features.is_empty() {
+            draws.set_kinds(features.order.clone(), features.sorts());
+        }
+        let archetype_visuals = HashMap::new();
         let texture_cache = TextureCache::new(device, queue);
 
         // Create grid draw call (only for debug/inspection modes)
@@ -1981,7 +723,7 @@ impl SceneRenderer {
             let grid = create_grid_mesh(40.0, 40, [0.3, 0.3, 0.3, 0.5]);
             Some(Self::create_draw_call(
                 device,
-                &pipeline,
+                &layouts,
                 &grid,
                 true,
                 TransformUniforms::new(),
@@ -1994,191 +736,90 @@ impl SceneRenderer {
 
         let shadow_pass = ShadowPass::new(device, DEFAULT_SHADOW_RESOLUTION);
 
-        let light_uniforms = LightUniforms::default_scene_lights();
-        let (light_buffer, light_bind_group) =
-            Self::create_light_bind(device, &pipeline, &light_uniforms, &shadow_pass);
+        let lights = lights::LightState::new(device, &layouts, &shadow_pass);
 
-        let skinned_pipeline = SkinnedPipeline::new(
-            device,
-            scene_format,
-            &pipeline.transform_bind_group_layout,
-            &pipeline.material_bind_group_layout,
-            &pipeline.light_bind_group_layout,
-            sample_count,
-        );
+        let sky = sky::SkyRenderer::new(device, pipelines.sky.as_deref());
 
-        let terrain_pipeline = TerrainPipeline::new(
-            device,
-            scene_format,
-            &pipeline.transform_bind_group_layout,
-            &pipeline.light_bind_group_layout,
-            sample_count,
-        );
-
-        let grass_pipeline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            GrassPipeline::new(
-                device,
-                scene_format,
-                &pipeline.transform_bind_group_layout,
-                &pipeline.light_bind_group_layout,
-                sample_count,
-            )
-        }))
-        .unwrap_or_else(|_| {
-            tracing::warn!("Grass pipeline creation failed — grass disabled");
-            None
-        });
-
-        let billboard_pipeline = BillboardPipeline::new(device, scene_format, sample_count);
-        let sprite2d_pipeline = Sprite2dPipeline::new(device, scene_format, sample_count);
-        let particle_pipeline = ParticlePipeline::new(device, scene_format, sample_count);
-        let skybox_pipeline = SkyboxPipeline::new(device, scene_format, sample_count);
-
-        let ocean_resources = Self::create_ocean_resources(
-            device,
-            scene_format,
-            &pipeline.transform_bind_group_layout,
-            &pipeline.light_bind_group_layout,
-            sample_count,
-        );
-        let sky_resources = Self::create_sky_resources(device, scene_format, sample_count);
-
-        // Create post-processing pipeline and resources for headless
+        // Create post-processing pipeline and resources
         let postprocess_config = PostProcessConfig::default();
-        let postprocess_pipeline = PostProcessPipeline::new(
-            device,
-            queue,
-            surface_format,
-            postprocess_config.kuwahara_enabled,
-        );
-        let postprocess_resources =
-            PostProcessResources::new(device, width, height, postprocess_config.kuwahara_enabled);
+        let postprocess_pipeline = PostProcessPipeline::new(device, queue, surface_format);
+        let postprocess_resources = PostProcessResources::new(device, size.0, size.1);
 
-        Self {
-            pipeline,
-            skinned_pipeline: Some(skinned_pipeline),
-            billboard_pipeline: Some(billboard_pipeline),
+        let mut renderer = Self {
+            layouts,
+            pipelines,
+            features,
+            shallow_wooze: HashMap::new(),
             archetype_visuals,
             mesh_cache: MeshCache::new(),
             draw_bind_cache: DrawBindCache::default(),
+            instancing: instancing::Instancing::default(),
+            kept_draws: kept_draws::KeptDraws::default(),
             box_mesh_cache: HashMap::new(),
             extract_frame: 0,
             ray_meshes: HashMap::new(),
+            runtime_mesh_generation: 0,
             ray_scene: Arc::default(),
-            entity_bone_buffers: HashMap::new(),
-            skinned_bone_binds: HashMap::new(),
             grid_draw,
-            entity_draws: Vec::new(),
-            skinned_entity_draws: Vec::new(),
-            transparent_draws: Vec::new(),
-            transparent_skinned_draws: Vec::new(),
-            culled_entity_draws: Vec::new(),
-            culled_transparent_draws: Vec::new(),
-            billboard_draws: Vec::new(),
+            draws,
             debug_state: DebugState::default(),
             wireframe_overlay_draws: Vec::new(),
             normal_arrow_draws: Vec::new(),
             skeleton_overlay_draws: Vec::new(),
             tonemapping_enabled: true,
-            light_buffer,
-            light_bind_group,
-            light_uniforms,
-            ambient_override: None,
-            diffuse_wrap_override: None,
-            oren_nayar_override: None,
-            sheen_override: None,
+            lights,
             texture_cache: Some(texture_cache),
             shadow_pass: Some(shadow_pass),
             selected_entity: None,
-            skybox_pipeline: Some(skybox_pipeline),
-            skybox_uniform_buffer: None,
-            skybox_uniform_bind_group: None,
-            skybox_texture_bind_group: None,
-            terrain_pipeline: Some(terrain_pipeline),
-            terrain_draws: Vec::new(),
-            terrain_material_bind_group: None,
-            terrain_material_buffer: None,
-            terrain_total_chunks: 0,
-            terrain_visible_chunks: 0,
+            entity_children: HashMap::new(),
+            selection_outline: None,
+            sky,
             camera_frustum: None,
-            grass_pipeline,
-            grass_instance_buffer: None,
-            grass_instance_count: 0,
-            grass_drawing: false,
-            grass_max_instances: 0,
-            grass_draw_args_buffer: None,
-            grass_count_readback: None,
+            lod_culled: 0,
             gpu_timer: None,
-            grass_compute_uniform_buffer: None,
-            grass_compute_uniform_bind_group: None,
-            grass_compute_texture_bind_group: None,
-            grass_compute_storage_bind_group: None,
-            grass_render_uniform_buffer: None,
-            grass_render_uniform_bind_group: None,
-            grass_render_instance_bind_group: None,
-            grass_entity_buffer: None,
-            grass_entity_count: 0,
-            grass_config: None,
-            grass_terrain_offset: [0.0; 3],
-            grass_terrain_width: 0.0,
-            grass_terrain_depth: 0.0,
-            grass_terrain_height_scale: 0.0,
-            grass_on_ground: false,
-            grass_scale_by_density: false,
-            grass_mask: None,
-            grass_needs_realloc: false,
-            grass_transform_buffer: None,
-            grass_transform_bind_group: None,
-            sky_pipeline: sky_resources.0,
-            sky_uniform_buffer: sky_resources.1,
-            sky_uniform_bind_group: sky_resources.2,
-            sky_params: crate::sky_pipeline::SkyParams::default(),
-            sky_active: false,
-            ocean_pipeline: ocean_resources.0,
-            ocean_uniform_buffer: ocean_resources.1,
-            ocean_uniform_bind_group: ocean_resources.2,
-            ocean_transform_buffer: ocean_resources.3,
-            ocean_transform_bind_group: ocean_resources.4,
-            ocean_sea_body_buffer: ocean_resources.5,
-            water_bodies: std::collections::BTreeMap::new(),
-            scene_water_bodies: std::collections::BTreeMap::new(),
-            ocean_spectrum: None,
-            ocean_visuals: crate::ocean_pipeline::OceanVisuals::default(),
-            ocean_active: false,
-            ocean_contact: None,
-            ocean_contact_prev: None,
-            ocean_contact_vel: [0.0; 3],
-            ocean_grab_color: None,
-            ocean_grab_depth: None,
-            ocean_grab_size: (0, 0),
-            ocean_grab_bind_group: None,
-            ocean_grab_dummy_bind_group: None,
-            ocean_grab_this_frame: false,
-            ocean_camera_near_far: (0.1, 1000.0),
-            ocean_time: 0.0,
-            // Headless particles (ADR 0068): zero instances until a caller
-            // steps a ParticleSystem, so existing pixel gates are unchanged.
-            particle_pipeline: Some(particle_pipeline),
-            particle_draws: Vec::new(),
-            particle_texture_bind_groups: HashMap::new(),
-            particle_upload_scratch: Vec::new(),
+            gpu_calls_at: crate::gpu_counts::totals(),
+            frame_gpu_calls: Default::default(),
+            gpu_frames: (0, 0),
+            frame_log: None,
+            frame_taps: None,
+            pass_knobs: None,
+            draw_times: Default::default(),
+            overdraw: Default::default(),
+            views: views::ViewState::new(config.composer),
+            style_mask: style_mask::StyleMaskState::new(),
+            style_frame: Default::default(),
+            fog_veil: fog_veil::FogVeilState::default(),
+            mask_view_forced: false,
+            debug_view_forced: None,
+            debug_view_missing_said: false,
+            look_clock: 0.0,
+            motion_hold: Default::default(),
+            style_dt: 1.0 / 60.0,
+            frame_boil: None,
+            again_boil: None,
             debug_overlay_draws: Vec::new(),
             world_lines: Vec::new(),
             world_line_px_per_point: 1.0,
             world_line_pipeline: None,
             clear_color: DEFAULT_CLEAR_COLOR,
-            sprite2d_pipeline: Some(sprite2d_pipeline),
-            sprite2d_batches: Vec::new(),
-            sample_count,
-            msaa_color: None,
-            msaa_depth: None,
-            depth_resolve_pipeline: None,
-            depth_resolve_layout: None,
+            msaa: Default::default(),
             postprocess_pipeline: Some(postprocess_pipeline),
             postprocess_resources: Some(postprocess_resources),
+            authored_postprocess: postprocess_config.clone(),
             postprocess_config,
+            post_config_generation: next_post_config_generation(),
+            // The distance levers start at their environment aliases (#1149)
+            quality: {
+                let lod = LodSettings::from_env();
+                crate::quality::QualitySettings {
+                    msaa: sample_count,
+                    lod_scale: lod.lod_scale,
+                    draw_distance_scale: lod.draw_distance_scale,
+                    ..Default::default()
+                }
+            },
             render_scale: 1.0,
-            surface_size: (width, height),
+            surface_size: size,
             scaled_depth: None,
             depth_upscale: None,
             ground_fog: None,
@@ -2187,500 +828,55 @@ impl SceneRenderer {
             ortho_height: 10.0,
             aspect_ratio: 16.0 / 9.0,
             bitmap_font_cache: HashMap::new(),
+            bitmap_font_scope: None,
             scene_dir: None,
-            grass_time: 0.0,
+            asset_scope: std::sync::Mutex::new(None),
+            styles: config.styles.unwrap_or_default(),
+            pixels_per_point: 1.0,
+            sway_time: 0.0,
             device_lost: false,
-        }
-    }
-
-    /// Load an imported model into the GPU mesh cache
-    pub fn load_model(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        name: &str,
-        import_result: &ImportResult,
-    ) {
-        let default_color = self
-            .archetype_visuals
-            .get("furniture")
-            .map(|v| v.color)
-            .unwrap_or([0.5, 0.5, 0.5, 1.0]);
-
-        self.mesh_cache
-            .upload_imported(device, name, import_result, default_color);
-
-        // Upload textures referenced by materials, namespaced by asset name
-        let both = self.upload_model_textures(device, queue, name, import_result);
-
-        // Patch material texture references on cached meshes to use namespaced names
-        if let Some(gpu_meshes) = self.mesh_cache.get_mut(name) {
-            for mesh in gpu_meshes.iter_mut() {
-                namespace_textures(&mut mesh.material, name, &both);
-            }
-        }
-    }
-
-    /// Load skinned meshes from an imported model into the GPU mesh cache
-    pub fn load_skinned_model(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        name: &str,
-        import_result: &ImportResult,
-    ) {
-        let default_color = self
-            .archetype_visuals
-            .get("character")
-            .map(|v| v.color)
-            .unwrap_or([0.5, 0.5, 0.5, 1.0]);
-
-        if let Some(sp) = &self.skinned_pipeline {
-            self.mesh_cache.upload_skinned(
-                device,
-                name,
-                import_result,
-                default_color,
-                &sp.bone_bind_group_layout,
-            );
-        }
-
-        // Also upload textures, namespaced by asset name
-        let both = self.upload_model_textures(device, queue, name, import_result);
-
-        // Patch material texture references on cached skinned meshes
-        if let Some(gpu_meshes) = self.mesh_cache.get_skinned_mut(name) {
-            for mesh in gpu_meshes.iter_mut() {
-                namespace_textures(&mut mesh.material, name, &both);
-            }
-        }
-    }
-
-    /// Upload a model's textures as `<asset>::<texture>`, each in the colour
-    /// space its materials read it in: normal and metallic-roughness maps
-    /// linear, base-colour and emissive maps (and unreferenced textures)
-    /// sRGB. A texture used both ways is uploaded twice, the linear copy as
-    /// `<asset>::<texture>#linear`; returns the names of those, for
-    /// [`namespace_textures`].
-    fn upload_model_textures(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        name: &str,
-        import_result: &ImportResult,
-    ) -> HashSet<String> {
-        let mut colour = HashSet::new();
-        let mut data = HashSet::new();
-        for m in &import_result.materials {
-            colour.extend(m.base_color_texture.iter().chain(&m.emissive_texture));
-            data.extend(m.normal_texture.iter().chain(&m.metallic_roughness_texture));
-        }
-        let mut both = HashSet::new();
-        if let Some(cache) = &mut self.texture_cache {
-            for texture in &import_result.textures {
-                let namespaced = format!("{}::{}", name, texture.name);
-                let is_data = data.contains(&texture.name);
-                if !is_data || colour.contains(&texture.name) {
-                    cache.upload(device, queue, &namespaced, texture, false);
-                }
-                if is_data && colour.contains(&texture.name) {
-                    cache.upload(device, queue, &format!("{namespaced}#linear"), texture, true);
-                    both.insert(texture.name.clone());
-                } else if is_data {
-                    cache.upload(device, queue, &namespaced, texture, true);
-                }
-            }
-        }
-        both
-    }
-
-    /// Upload an entity's bone matrices to the GPU.
-    ///
-    /// Each skinned entity gets its own storage buffer (created on first use),
-    /// so several entities instancing the same asset can play different clips.
-    /// The asset's shared buffer is also written so code paths that draw the
-    /// asset without an entity (previews) keep animating.
-    pub fn update_bone_matrices(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        entity_id: flint_core::EntityId,
-        asset_name: &str,
-        matrices: &[[[f32; 4]; 4]],
-    ) {
-        if self.device_lost {
-            return;
-        }
-        let bytes: &[u8] = bytemuck::cast_slice(matrices);
-        let capacity = crate::skinned_pipeline::MAX_BONES * std::mem::size_of::<[[f32; 4]; 4]>();
-        let buffer = self
-            .entity_bone_buffers
-            .entry(entity_id)
-            .or_insert_with(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!(
-                        "{} Bone Buffer (entity {:?})",
-                        asset_name, entity_id
-                    )),
-                    size: capacity as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            });
-        queue.write_buffer(buffer, 0, &bytes[..bytes.len().min(capacity)]);
-        if let Some(skinned_meshes) = self.mesh_cache.get_skinned_mut(asset_name) {
-            for mesh in skinned_meshes.iter_mut() {
-                queue.write_buffer(&mesh.bone_buffer, 0, bytes);
-            }
-        }
-    }
-
-    /// Drop per-entity bone buffers (call when a scene is unloaded).
-    pub fn clear_entity_bone_buffers(&mut self) {
-        self.entity_bone_buffers.clear();
-        self.skinned_bone_binds.clear();
-    }
-
-    /// Load a texture from an image file into the texture cache
-    pub fn load_texture_file(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        name: &str,
-        path: &Path,
-    ) -> Result<bool, String> {
-        if let Some(cache) = &mut self.texture_cache {
-            cache.load_file(device, queue, name, path)
-        } else {
-            Err("Texture cache not initialized".to_string())
-        }
-    }
-
-    /// Load raw RGBA8 pixel data into the texture cache.
-    ///
-    /// Returns `Ok(true)` if newly uploaded, `Ok(false)` if already cached.
-    pub fn load_texture_rgba(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        name: &str,
-        width: u32,
-        height: u32,
-        data: &[u8],
-        is_normal_map: bool,
-    ) -> Result<bool, String> {
-        if let Some(cache) = &mut self.texture_cache {
-            cache.upload_rgba(device, queue, name, width, height, data, is_normal_map)
-        } else {
-            Err("Texture cache not initialized".to_string())
-        }
-    }
-
-    /// Create or replace the named mesh from raw vertex/index data.
-    ///
-    /// Any entity whose `model.asset` is `name` draws it from the next
-    /// `update_from_world`. Replacing a mesh frees the old GPU buffers once
-    /// the current frame's draw lists let go of them, so a mesh can be
-    /// rebuilt as often as needed without growing GPU memory. Vertex colours
-    /// are used when `material.use_vertex_color` is set; they are linear,
-    /// so convert sRGB colours with [`crate::srgb_to_linear`].
-    pub fn load_procedural_mesh(
-        &mut self,
-        device: &wgpu::Device,
-        name: &str,
-        vertices: &[crate::primitives::Vertex],
-        indices: &[u32],
-        material: flint_import::ImportedMaterial,
-    ) {
-        self.ray_meshes.remove(name);
-        self.mesh_cache
-            .upload_procedural(device, name, vertices, indices, material);
-    }
-
-    /// Make the mesh `name` a ray target (ADR 0105): from the next
-    /// `update_from_world`, every entity drawing it places `mesh` in
-    /// [`ray_scene`](Self::ray_scene) at its world matrix. Build `mesh` from
-    /// the positions and indices the mesh was uploaded with. `None` stops it
-    /// being one. Uploading the mesh again, or removing it, also stops it,
-    /// so set it again after each upload.
-    pub fn set_ray_mesh(&mut self, name: &str, mesh: Option<Arc<flint_core::ray_mesh::RayMesh>>) {
-        match mesh {
-            Some(m) => {
-                self.ray_meshes.insert(name.to_string(), m);
-            }
-            None => {
-                self.ray_meshes.remove(name);
-            }
-        }
-    }
-
-    /// The ray targets as the last `update_from_world` found them: each
-    /// entity drawing a mesh made one with [`set_ray_mesh`](Self::set_ray_mesh),
-    /// at its world matrix (ADR 0105). Cast rays through it to find what's
-    /// drawn along a line. A new scene is made each update, so a clone held
-    /// across frames goes on answering for the frame it came from.
-    pub fn ray_scene(&self) -> Arc<flint_core::ray_mesh::RayScene> {
-        self.ray_scene.clone()
-    }
-
-    /// Remove the named mesh. Returns whether it existed. Entities still
-    /// naming it in `model.asset` draw nothing (or their `bounds` box, if
-    /// they have one) until a mesh with that name is uploaded again (ADR 0074).
-    pub fn remove_mesh(&mut self, name: &str) -> bool {
-        self.ray_meshes.remove(name);
-        self.mesh_cache.remove(name)
-    }
-
-    /// Get a mutable reference to the mesh cache
-    pub fn mesh_cache_mut(&mut self) -> &mut MeshCache {
-        &mut self.mesh_cache
-    }
-
-    /// Get a reference to the mesh cache
-    pub fn mesh_cache(&self) -> &MeshCache {
-        &self.mesh_cache
-    }
-
-    /// Read-only access to the current debug state
-    pub fn debug_state(&self) -> &DebugState {
-        &self.debug_state
-    }
-
-    /// Mutable access to the debug state
-    pub fn debug_state_mut(&mut self) -> &mut DebugState {
-        &mut self.debug_state
-    }
-
-    /// Set the shading debug mode
-    pub fn set_debug_mode(&mut self, mode: DebugMode) {
-        self.debug_state.mode = mode;
-    }
-
-    /// Collect rendering statistics for the current frame.
-    ///
-    /// Timing (`fps`, `frame_time_ms`) and `resolution` are left at zero —
-    /// the caller fills these from their own timing and context.
-    /// `scene_resolution` is the renderer's own.
-    pub fn collect_stats(&self) -> crate::render_stats::RenderStats {
-        use crate::grass_pipeline::BLADE_INDEX_COUNT;
-
-        let entity_draws = self.entity_draws.len() as u32;
-        let skinned_draws = self.skinned_entity_draws.len() as u32;
-        let terrain_draws = self.terrain_visible_chunks;
-        let transparent_draws =
-            (self.transparent_draws.len() + self.transparent_skinned_draws.len()) as u32;
-        let billboard_draws = self.billboard_draws.len() as u32;
-        let particle_draws = self.particle_draws.len() as u32;
-        let sprite_batches = self.sprite2d_batches.len() as u32;
-        let grass_draw_calls = if self.grass_drawing {
-            1u32
-        } else {
-            0
         };
-
-        let draw_calls = entity_draws
-            + skinned_draws
-            + terrain_draws
-            + transparent_draws
-            + billboard_draws
-            + particle_draws
-            + sprite_batches
-            + grass_draw_calls;
-
-        // Triangles: sum index_count/3 for types that have it, fixed counts for others
-        let mut triangles: u32 = 0;
-        for d in &self.entity_draws {
-            triangles += d.index_count / 3;
-        }
-        for d in &self.skinned_entity_draws {
-            triangles += d.index_count / 3;
-        }
-        for d in &self.transparent_draws {
-            triangles += d.index_count / 3;
-        }
-        for d in &self.transparent_skinned_draws {
-            triangles += d.index_count / 3;
-        }
-        for d in &self.terrain_draws {
-            triangles += d.index_count / 3;
-        }
-        // Billboards: each is a fixed quad (2 triangles)
-        triangles += billboard_draws * 2;
-        // Particles: instanced quads (2 triangles per instance)
-        let particle_instances: u32 = self.particle_draws.iter().map(|d| d.instance_count).sum();
-        triangles += particle_instances * 2;
-        // Sprites: instanced quads (2 triangles per instance)
-        let sprite_instances: u32 = self.sprite2d_batches.iter().map(|b| b.instance_count).sum();
-        triangles += sprite_instances * 2;
-        // Grass: BLADE_INDEX_COUNT indices per instance
-        triangles += self.grass_instance_count * BLADE_INDEX_COUNT / 3;
-
-        // Shadow stats: estimate as main pass × CASCADE_COUNT, counting only
-        // the draws that cast (ADR 0100)
-        let cascade_count = crate::shadow::CASCADE_COUNT as u32;
-        let casting = self.entity_draws.iter().filter(|d| d.casts_shadow);
-        let casting_skinned = self.skinned_entity_draws.iter().filter(|d| d.casts_shadow);
-        let shadow_entity_draws =
-            (casting.clone().count() + casting_skinned.clone().count()) as u32 + terrain_draws;
-        let shadow_draw_calls = shadow_entity_draws * cascade_count;
-        let shadow_triangles = {
-            let mut t: u32 = 0;
-            for d in casting {
-                t += d.index_count / 3;
-            }
-            for d in casting_skinned {
-                t += d.index_count / 3;
-            }
-            for d in &self.terrain_draws {
-                t += d.index_count / 3;
-            }
-            t * cascade_count
-        };
-
-        crate::render_stats::RenderStats {
-            draw_calls,
-            triangles,
-            entity_draws,
-            culled_draws: (self.culled_entity_draws.len() + self.culled_transparent_draws.len())
-                as u32,
-            skinned_draws,
-            terrain_draws,
-            terrain_total_chunks: self.terrain_total_chunks,
-            transparent_draws,
-            billboard_draws,
-            particle_draws,
-            particle_instances,
-            sprite_batches,
-            grass_instances: self.grass_instance_count,
-            grass_draw_calls,
-            shadow_draw_calls,
-            shadow_triangles,
-            gpu_passes: self
-                .gpu_timer
-                .as_ref()
-                .map(|t| t.timings().passes.clone())
-                .unwrap_or_default(),
-            gpu_frame_ms: self
-                .gpu_timer
-                .as_ref()
-                .map_or(0.0, |t| t.timings().frame_ms),
-            scene_resolution: self.scene_size().into(),
-            ..Default::default()
-        }
+        // Its features' quality keys at their starting values (ADR 0141
+        // section 10, #1783): what `quality()` hands a host to set
+        renderer.quality.features = renderer.feature_quality();
+        renderer
     }
 
-    /// Time the frame's phases on the GPU, or stop (ADR 0108): the grass
-    /// compute, the shadows, the scene, the post-process chain, its last
-    /// pass (the composite, or FXAA when it's on) and the world lines, each
-    /// a scope, into [`RenderStats::gpu_passes`]. Off by default. The
-    /// device must have been created with `Features::TIMESTAMP_QUERY`
-    /// (Flint's contexts ask for it where the adapter has it); without it
-    /// timing stays off. Returns whether timing is on.
-    ///
-    /// The host ends each frame with
-    /// [`finish_gpu_timings`](Self::finish_gpu_timings), after its last
-    /// timed submission.
-    ///
-    /// [`RenderStats::gpu_passes`]: crate::RenderStats::gpu_passes
-    pub fn set_gpu_timing(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, on: bool) -> bool {
-        if !on {
-            self.gpu_timer = None;
-        } else if self.gpu_timer.is_none() {
-            self.gpu_timer = crate::gpu_timer::GpuTimer::new(device, queue);
-        }
-        self.gpu_timer.is_some()
+    /// This frame's game time, for motion held on twos (#405): call it each
+    /// frame before uploading bones and before `update_from_world`, with the
+    /// clock the post time follows (the player's `total_time`, a capture's
+    /// moment), so poses and a style's `boil` turn on the same frames. A
+    /// renderer never stamped holds nothing: every pose is live.
+    pub fn set_motion_time(&mut self, seconds: f64) {
+        self.motion_hold.set_time(seconds);
     }
 
-    /// Whether the frame's phases are being timed.
-    pub fn gpu_timing(&self) -> bool {
-        self.gpu_timer.is_some()
+    /// Whether anything is drawn on ticks this frame (#405).
+    pub fn motion_held(&self) -> bool {
+        self.motion_hold.any()
     }
 
-    /// The timer, while timing is on, for a host to time its own work (its
-    /// UI, say) in the same frame: [`GpuTimer::begin`] and
-    /// [`GpuTimer::end`] round it.
-    ///
-    /// [`GpuTimer::begin`]: crate::GpuTimer::begin
-    /// [`GpuTimer::end`]: crate::GpuTimer::end
-    pub fn gpu_timer_mut(&mut self) -> Option<&mut crate::gpu_timer::GpuTimer> {
-        self.gpu_timer.as_mut()
+    /// Let `entity`'s next pose and position through a hold now, and hold
+    /// those (#871): what an editor calls when it changed the pose by hand
+    /// (a layer weight, a posed bone) rather than by time, so the change
+    /// shows within the tick, paused or not.
+    pub fn release_motion_hold(&mut self, entity: flint_core::EntityId) {
+        self.motion_hold.release(entity);
     }
 
-    /// End the frame's GPU timing: pick up the times read back so far and
-    /// send this frame's back. Call once a frame after the last timed
-    /// submission, before presenting. Does nothing while timing is off.
-    pub fn finish_gpu_timings(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if let Some(timer) = &mut self.gpu_timer {
-            timer.finish_frame(device, queue);
-        }
+    /// Whether `entity`'s bones should be written this frame (#405): always
+    /// when it isn't held, once a tick when it is. What a render feature's
+    /// bone writer asks before it writes an entity's own bones (rig's,
+    /// #1744), as the core asked before it moved.
+    pub fn bones_due(&mut self, entity: flint_core::EntityId) -> bool {
+        self.motion_hold.bones_due(entity)
     }
 
-    /// Toggle normal direction arrows on/off, returns the new state
-    pub fn toggle_normal_arrows(&mut self) -> bool {
-        self.debug_state.show_normals = !self.debug_state.show_normals;
-        self.debug_state.show_normals
-    }
-
-    /// Toggle skeleton overlay on/off, returns the new state
-    pub fn toggle_skeleton_overlay(&mut self) -> bool {
-        self.debug_state.show_skeleton = !self.debug_state.show_skeleton;
-        self.debug_state.show_skeleton
-    }
-
-    /// Set the skeleton overlay mesh (line-list geometry for bone visualization)
-    pub fn set_skeleton_overlay(&mut self, device: &wgpu::Device, mesh: &crate::primitives::Mesh) {
-        self.skeleton_overlay_draws.clear();
-        if mesh.indices.is_empty() {
-            return;
-        }
-        let tex_cache = self.texture_cache.as_ref().expect("texture cache");
-        let draw = Self::create_draw_call(
-            device,
-            &self.pipeline,
-            mesh,
-            true,
-            TransformUniforms::new(),
-            MaterialUniforms::procedural(),
-            tex_cache,
-        );
-        self.skeleton_overlay_draws.push(draw);
-    }
-
-    /// Clear skeleton overlay draw calls
-    pub fn clear_skeleton_overlay(&mut self) {
-        self.skeleton_overlay_draws.clear();
-    }
-
-    /// Show or hide the ground-plane grid at runtime
-    pub fn set_show_grid(&mut self, device: &wgpu::Device, show: bool) {
-        if show && self.grid_draw.is_none() {
-            let grid = create_grid_mesh(40.0, 40, [0.3, 0.3, 0.3, 0.5]);
-            let tc = self
-                .texture_cache
-                .as_ref()
-                .expect("texture cache must exist");
-            self.grid_draw = Some(Self::create_draw_call(
-                device,
-                &self.pipeline,
-                &grid,
-                true,
-                TransformUniforms::new(),
-                MaterialUniforms::procedural(),
-                tc,
-            ));
-        } else if !show {
-            self.grid_draw = None;
-        }
-    }
-
-    /// Whether the ground-plane grid is currently visible
-    pub fn show_grid(&self) -> bool {
-        self.grid_draw.is_some()
-    }
-
-    /// Enable or disable tone mapping
-    pub fn set_tonemapping(&mut self, enabled: bool) {
-        self.tonemapping_enabled = enabled;
+    /// Forget every pose a motion hold keeps (a scene is unloaded: its
+    /// entities' ids never come back). The render features forget their
+    /// own at the next scene's `bind_scene`.
+    pub fn clear_motion_holds(&mut self) {
+        self.motion_hold.clear();
     }
 
     /// Enable or disable shadow mapping
@@ -2695,125 +891,31 @@ impl SceneRenderer {
         let was_enabled = self.shadow_pass.as_ref().map_or(false, |sp| sp.enabled);
         let mut shadow_pass = ShadowPass::new(device, resolution);
         shadow_pass.enabled = was_enabled;
+        if let Some(old) = &self.shadow_pass {
+            shadow_pass.set_cascades(old.cascades());
+            shadow_pass.set_distance(old.distance());
+        }
 
         // Recreate light bind group with new shadow pass resources
-        let (light_buffer, light_bind_group) =
-            Self::create_light_bind(device, &self.pipeline, &self.light_uniforms, &shadow_pass);
-        self.light_buffer = light_buffer;
-        self.light_bind_group = light_bind_group;
+        self.lights.rebind(device, &self.layouts, &shadow_pass);
         self.shadow_pass = Some(shadow_pass);
     }
 
-    /// Set the entity to highlight with a selection glow, or None to clear
-    pub fn set_selected_entity(&mut self, id: Option<flint_core::EntityId>) {
-        self.selected_entity = id;
+    /// Draw no skybox until the next [`load_skybox`](Self::load_skybox): a
+    /// scene that names none starts without the last scene's (#723).
+    pub fn clear_skybox(&mut self) {
+        self.sky.clear_skybox();
     }
 
-    /// Toggle shadows on/off, returns the new state
+    /// Whether a skybox is loaded and will be drawn.
+    pub fn has_skybox(&self) -> bool {
+        self.sky.has_skybox()
+    }
+
     /// Load an equirectangular panorama image as a skybox
     pub fn load_skybox(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path) {
-        let skybox_pipeline = match &self.skybox_pipeline {
-            Some(p) => p,
-            None => {
-                tracing::warn!("Skybox pipeline not available");
-                return;
-            }
-        };
-
-        // Load panorama image
-        let img = match open_image(path) {
-            Ok(img) => img.to_rgba8(),
-            Err(e) => {
-                tracing::warn!("Failed to load skybox '{}': {:?}", path.display(), e);
-                return;
-            }
-        };
-        let (width, height) = img.dimensions();
-
-        // Create GPU texture
-        let texture_size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Skybox Panorama Texture"),
-            size: texture_size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        queue.write_texture(
-            wgpu::ImageCopyTexture {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &img,
-            wgpu::ImageDataLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * width),
-                rows_per_image: Some(height),
-            },
-            texture_size,
-        );
-
-        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("Skybox Sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        // Create uniform buffer
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Skybox Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[SkyboxUniforms {
-                inv_view_proj: identity_matrix(),
-            }]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        // Create bind groups
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &skybox_pipeline.uniform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-            label: Some("Skybox Uniform Bind Group"),
-        });
-
-        let texture_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &skybox_pipeline.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-            label: Some("Skybox Texture Bind Group"),
-        });
-
-        self.skybox_uniform_buffer = Some(uniform_buffer);
-        self.skybox_uniform_bind_group = Some(uniform_bind_group);
-        self.skybox_texture_bind_group = Some(texture_bind_group);
-
-        println!("Loaded skybox: {} ({}x{})", path.display(), width, height);
+        self.sky
+            .load_skybox(device, queue, self.pipelines.skybox.as_deref(), path);
     }
 
     pub fn toggle_shadows(&mut self) -> bool {
@@ -2830,6 +932,66 @@ impl SceneRenderer {
         self.shadow_pass.as_ref().is_some_and(|sp| sp.enabled)
     }
 
+    /// The scene's `[environment] shadows` (#627). False keeps the shadow
+    /// pass from drawing at all, over the quality tier and F4,
+    /// which keep their own setting for the next scene.
+    pub fn set_scene_shadows(&mut self, on: bool) {
+        self.lights.set_scene_shadows(on);
+    }
+
+    /// The scene's `[environment] default_lights` (#627). False lights a
+    /// scene with no light entities by its ambient alone (and emission),
+    /// instead of the built-in key and fill. Takes effect at the next
+    /// `update_from_world`.
+    pub fn set_default_lights(&mut self, on: bool) {
+        self.lights.set_default_lights(on);
+    }
+
+    /// Whether this frame draws the shadow cascades (#627): shadows are on,
+    /// the scene allows them, and its strongest directional light gives
+    /// light or god rays. A sun of intensity 0 contributes nothing the
+    /// maps could darken, so its pass is skipped and every caster with it.
+    pub fn shadows_drawn(&self) -> bool {
+        self.shadows_enabled() && self.lights.scene_shadows() && self.lights.sun_casts()
+    }
+
+    /// Whether this frame draws a spot light's shadow map (#504): shadows
+    /// are on, the scene allows them, and a spot with `cast_shadows = true`
+    /// that gives light is among the spots the camera's frame uploaded.
+    /// Known once the frame's lights are uploaded (in `encode_to`); before
+    /// that, last frame's answer.
+    pub fn spot_shadow_drawn(&self) -> bool {
+        self.shadows_enabled() && self.lights.scene_shadows() && self.lights.shadow_spot().is_some()
+    }
+
+    /// Whether this frame draws a point light's cube shadow map (#1112), as
+    /// [`Self::spot_shadow_drawn`] says for the spot's: a point light with
+    /// `cast_shadows = true` that gives light is among those uploaded.
+    pub fn point_shadow_drawn(&self) -> bool {
+        self.shadows_enabled()
+            && self.lights.scene_shadows()
+            && self.lights.shadow_point().is_some()
+    }
+
+    /// The shadow map layers this frame draws: the cascades if a sun casts,
+    /// the spot's if a spot does, the point's if a point light does.
+    pub fn shadow_layers_drawn(&self) -> u32 {
+        let cascades = match &self.shadow_pass {
+            Some(sp) if self.shadows_drawn() => sp.cascades() as u32,
+            _ => 0,
+        };
+        let spot = (self.shadow_pass.is_some() && self.spot_shadow_drawn()) as u32;
+        let point = (self.shadow_pass.is_some() && self.point_shadow_drawn()) as u32;
+        cascades + spot + point
+    }
+
+    /// The views the shadow layers are drawn through this frame: one a
+    /// layer, but six for a point light's cube, each a draw of its casters.
+    pub(crate) fn shadow_views_drawn(&self) -> u32 {
+        let point = (self.shadow_pass.is_some() && self.point_shadow_drawn()) as u32;
+        self.shadow_layers_drawn() + 5 * point
+    }
+
     /// Current shadow map resolution per cascade
     pub fn shadow_resolution(&self) -> u32 {
         self.shadow_pass
@@ -2837,729 +999,251 @@ impl SceneRenderer {
             .map_or(crate::shadow::DEFAULT_SHADOW_RESOLUTION, |sp| sp.resolution)
     }
 
-    fn default_archetype_visuals() -> HashMap<String, ArchetypeVisual> {
-        let mut archetype_visuals = HashMap::new();
-
-        archetype_visuals.insert(
-            "room".to_string(),
-            ArchetypeVisual {
-                color: [0.27, 0.53, 1.0, 0.5],
-                wireframe: true,
-                default_size: [10.0, 4.0, 10.0],
-            },
-        );
-
-        archetype_visuals.insert(
-            "door".to_string(),
-            ArchetypeVisual {
-                color: [1.0, 0.53, 0.27, 1.0],
-                wireframe: false,
-                default_size: [1.0, 2.0, 0.1],
-            },
-        );
-
-        archetype_visuals.insert(
-            "furniture".to_string(),
-            ArchetypeVisual {
-                color: [0.27, 1.0, 0.53, 1.0],
-                wireframe: false,
-                default_size: [1.0, 1.0, 1.0],
-            },
-        );
-
-        archetype_visuals.insert(
-            "character".to_string(),
-            ArchetypeVisual {
-                color: [1.0, 1.0, 0.27, 1.0],
-                wireframe: false,
-                default_size: [0.5, 1.8, 0.5],
-            },
-        );
-
-        archetype_visuals.insert(
-            "wall".to_string(),
-            ArchetypeVisual {
-                color: [0.76, 0.70, 0.60, 1.0],
-                wireframe: false,
-                default_size: [10.0, 4.0, 0.3],
-            },
-        );
-
-        archetype_visuals.insert(
-            "floor".to_string(),
-            ArchetypeVisual {
-                color: [0.55, 0.55, 0.52, 1.0],
-                wireframe: false,
-                default_size: [10.0, 0.2, 10.0],
-            },
-        );
-
-        archetype_visuals.insert(
-            "ceiling".to_string(),
-            ArchetypeVisual {
-                color: [0.65, 0.62, 0.58, 1.0],
-                wireframe: false,
-                default_size: [10.0, 0.2, 10.0],
-            },
-        );
-
-        archetype_visuals.insert(
-            "pillar".to_string(),
-            ArchetypeVisual {
-                color: [0.70, 0.65, 0.55, 1.0],
-                wireframe: false,
-                default_size: [0.5, 4.0, 0.5],
-            },
-        );
-
-        archetype_visuals
-    }
-
-    /// Set visual representation for an archetype
-    pub fn set_archetype_visual(&mut self, archetype: &str, visual: ArchetypeVisual) {
-        self.archetype_visuals.insert(archetype.to_string(), visual);
-    }
-
     // ── Slim update_from_world: dispatch loop calling extraction helpers ──
 
     /// Update meshes from the world state
-    #[profiling::function]
-    pub fn update_from_world(&mut self, world: &FlintWorld, device: &wgpu::Device) {
+    pub(crate) fn update_from_world(&mut self, world: &FlintWorld, device: &wgpu::Device) {
+        flint_core::scope!("update_from_world");
         if self.device_lost {
             return;
         }
-        self.entity_draws.clear();
-        self.skinned_entity_draws.clear();
-        self.transparent_draws.clear();
-        self.transparent_skinned_draws.clear();
-        self.culled_entity_draws.clear();
-        self.culled_transparent_draws.clear();
-        self.billboard_draws.clear();
-        self.sprite2d_batches.clear();
+        self.draws.clear_extracted();
         self.wireframe_overlay_draws.clear();
         self.normal_arrow_draws.clear();
         self.extract_frame = self.extract_frame.wrapping_add(1);
 
-        // Extract lights from scene entities
-        self.extract_lights_from_world(world);
+        // The hierarchy, for the selection outline's subtree (#602)
+        self.entity_children.clear();
+        {
+            flint_core::scope!("extract::hierarchy");
+            for id in world.ids_by_name() {
+                if let Some(parent) = world.get_parent(id) {
+                    self.entity_children.entry(parent).or_default().push(id);
+                }
+            }
+        }
 
-        // Extract ocean params (regenerates the wave spectrum only on change)
-        self.extract_ocean_from_world(world);
-        self.extract_ocean_contact_from_world(world);
-        self.extract_water_bodies_from_world(world, device);
-        if self.water_active() {
-            // Ocean always binds group 3; make sure the placeholder exists
-            // even on paths where the grab pass never runs.
-            self.ensure_ocean_grab_dummy(device);
+        {
+            flint_core::scope!("extract::style_mask");
+            self.sync_debug_styles();
+            // Ids for every styled entity: they say which styles are on for
+            // entities alone (#266) as well as what the mask holds (#263)
+            if self.postprocess_resources.is_some() && self.postprocess_config.enabled {
+                self.style_mask
+                    .resolve(world, &self.styles, &self.postprocess_config);
+            } else {
+                self.style_mask.clear();
+            }
+        }
+
+        // Who is drawn on ticks this frame (#405): empty, and unwalked, in a
+        // scene with no motion_hold and no whole-frame rate. Before the
+        // lights, which a held entity carries on its ticks too (#873)
+        {
+            flint_core::scope!("extract::motion_hold");
+            self.motion_hold.set_rates(crate::motion_hold::held_rates(
+                world,
+                self.postprocess_config.motion_hold,
+            ));
+            if self.motion_hold.any() {
+                // (A render feature's bones, rig's, are said shown at its
+                // `prepare`, #1744.) A prop's own strokes (#544, pencil's `grid = "local"`)
+                // ride the matrix it is drawn with, the held one
+                let hold = &mut self.motion_hold;
+                self.style_mask
+                    .hold_local_frames(|root, live| hold.matrix(root, live));
+            }
+        }
+
+        // Extract lights from scene entities
+        {
+            flint_core::scope!("extract::lights");
+            self.lights.extract(world, &mut self.motion_hold);
         }
 
         // Extract procedural sky params (+ optional ambient override)
-        self.extract_sky_from_world(world);
+        {
+            flint_core::scope!("extract::sky");
+            self.sky.extract(
+                world,
+                self.pipelines.sky.is_some(),
+                &mut self.lights.uniforms,
+            );
+        }
 
         let need_overlay = self.debug_state.mode == DebugMode::WireframeOverlay
             || self.debug_state.mode == DebugMode::WireframeOnly;
         let need_normals = self.debug_state.show_normals;
         let arrow_length = self.debug_state.normal_arrow_length;
 
-        // Collect sprite2d instances for batching (texture_name, layer, instance data)
-        let mut sprite2d_collected: Vec<(String, i32, Sprite2dInstanceGpu)> = Vec::new();
-
         // Temporarily take texture_cache to avoid borrow conflicts
         let tex_cache = self.texture_cache.take();
         let tex_cache_ref = tex_cache.as_ref().unwrap();
 
         // The ray targets, placed afresh (ADR 0105).
-        let mut ray_scene = flint_core::ray_mesh::RayScene::new();
+        let mut ray_scene = flint_geometry::ray_mesh::RayScene::new();
 
-        for entity in world.all_entities() {
-            let archetype = entity.archetype.as_deref().unwrap_or("unknown");
-            let visual =
-                self.archetype_visuals
-                    .get(archetype)
-                    .cloned()
-                    .unwrap_or(ArchetypeVisual {
-                        color: [0.5, 0.5, 0.5, 1.0],
-                        wireframe: false,
-                        default_size: [1.0, 1.0, 1.0],
-                    });
+        // What `visibility { visible = false }` hides, descendants included
+        // (#628): empty and unwalked in a scene that never hides anything.
+        let hidden = world.hidden_entities();
 
-            let model_matrix = world
-                .get_world_matrix(entity.id)
-                .unwrap_or_else(|| Transform::default().to_matrix());
-            let world_pos = [model_matrix[3][0], model_matrix[3][1], model_matrix[3][2]];
+        // A still model entity pushes its items of the frame before (#1831),
+        // unless the frame reads more than the entity: debug views made per
+        // draw, or motion holds (the drawn matrix is the held one)
+        let keeps = !need_overlay && !need_normals && !self.motion_hold.any();
+        if !keeps {
+            self.kept_draws.clear(&mut self.draw_bind_cache);
+        }
+        self.kept_draws.begin();
+        let mesh_stamp = self.mesh_cache.stamp();
+        let texture_stamp = tex_cache_ref.stamp();
 
-            // Check if entity has a model component
-            let model_asset = world
-                .get_components(entity.id)
-                .and_then(|components| components.get(comp::MODEL).cloned())
-                .and_then(|model| {
-                    model
-                        .get("asset")
-                        .and_then(|v| v.as_str().map(String::from))
-                });
-
-            if let Some(asset_name) = &model_asset {
-                if let Some(mesh) = self.ray_meshes.get(asset_name) {
-                    ray_scene.add(entity.id, mesh.clone(), model_matrix);
+        {
+            // One scope for the walk, never one an entity (#1096)
+            flint_core::scope!("extract::entities", world.entity_count());
+            for id in world.ids_by_name() {
+                if hidden.contains(&id) {
+                    continue;
+                }
+                if keeps {
+                    if let Some(kept) = self.kept_draws.reuse(
+                        id,
+                        world,
+                        mesh_stamp,
+                        texture_stamp,
+                        self.extract_frame,
+                        &mut self.draw_bind_cache,
+                        &mut self.draws,
+                    ) {
+                        if let Some(mesh) = self.ray_meshes.get(&kept.asset) {
+                            ray_scene.add(id, mesh.clone(), kept.matrix);
+                        }
+                        continue;
+                    }
                 }
 
-                // Check for skinned meshes first
-                if self.extract_skinned_entity(
-                    device,
-                    tex_cache_ref,
-                    world,
-                    entity.id,
-                    asset_name,
-                    model_matrix,
-                    need_overlay,
-                ) {
+                // Where the frame draws it: a body physics moves is blended
+                // between its last two steps (#1683)
+                let model_matrix = world
+                    .drawn_matrix(id)
+                    .unwrap_or_else(|| Transform::default().to_matrix());
+                // Held on twos (#405): where it was drawn when its tick began
+                let model_matrix = self.motion_hold.matrix(id, model_matrix);
+
+                // Check if entity has a model component
+                let model_asset = world.view(id, comp::MODEL).opt_str("asset");
+
+                if let Some(asset_name) = model_asset {
+                    if let Some(mesh) = self.ray_meshes.get(asset_name) {
+                        ray_scene.add(id, mesh.clone(), model_matrix);
+                    }
+
+                    // A model a render feature holds is its to draw (a
+                    // skinned one, rig's, #1744, #1843): the core draws none
+                    if self.features.holds_model(asset_name) {
+                        continue;
+                    }
+
+                    // Check for standard (non-skinned) model, kept for the
+                    // next frame when the frame keeps
+                    let made = keeps
+                        .then(|| kept_draws::Made::of(world, id, mesh_stamp, texture_stamp))
+                        .flatten();
+                    if self.extract_model_entity(
+                        device,
+                        tex_cache_ref,
+                        world,
+                        id,
+                        asset_name,
+                        model_matrix,
+                        need_overlay,
+                        need_normals,
+                        arrow_length,
+                        made,
+                    ) {
+                        continue;
+                    }
+                }
+
+                // An entity a render feature draws itself (#1665: the
+                // sprite package's sprites, billboards and 2D text), with
+                // the matrix it is drawn with
+                if self.feature_entity(device, tex_cache_ref, world, id, model_matrix) {
                     continue;
                 }
 
-                // Check for standard (non-skinned) model
-                if self.extract_model_entity(
+                let visual = world
+                    .get_components(id)
+                    .and_then(|c| c.archetype.as_deref())
+                    .and_then(|archetype| self.archetype_visuals.get(archetype))
+                    .copied()
+                    .unwrap_or_default();
+
+                // Only draw fallback geometry for entities that explicitly have bounds
+                if let Some(components) = world.get_components(id) {
+                    let has_bounds = components.get(comp::BOUNDS).is_some();
+                    if !has_bounds {
+                        continue;
+                    }
+                }
+
+                // Fall back to procedural bounds geometry
+                self.extract_bounds_entity(
                     device,
                     tex_cache_ref,
                     world,
-                    entity.id,
-                    asset_name,
+                    id,
+                    &visual,
                     model_matrix,
                     need_overlay,
                     need_normals,
                     arrow_length,
-                ) {
-                    continue;
-                }
+                );
             }
-
-            // Check for sprite component — render as billboard or 2D sprite
-            if let Some(components) = world.get_components(entity.id) {
-                if let Some(sprite) = components.get(comp::SPRITE) {
-                    self.extract_sprite_entity(
-                        device,
-                        tex_cache_ref,
-                        world,
-                        entity.id,
-                        components,
-                        sprite,
-                        world_pos,
-                        &mut sprite2d_collected,
-                    );
-                    continue;
-                }
-            }
-
-            // Standalone ui_text: entities with ui_text but no sprite
-            if let Some(components) = world.get_components(entity.id) {
-                if self.extract_ui_text_entity(
-                    tex_cache_ref,
-                    entity.id,
-                    components,
-                    world_pos,
-                    &mut sprite2d_collected,
-                ) {
-                    continue;
-                }
-            }
-
-            // Only draw fallback geometry for entities that explicitly have bounds
-            if let Some(components) = world.get_components(entity.id) {
-                let has_bounds = components.get(comp::BOUNDS).is_some();
-                if !has_bounds {
-                    continue;
-                }
-            }
-
-            // Fall back to procedural bounds geometry
-            self.extract_bounds_entity(
-                device,
-                tex_cache_ref,
-                world,
-                entity.id,
-                &visual,
-                model_matrix,
-                need_overlay,
-                need_normals,
-                arrow_length,
-            );
         }
 
-        // Sort & batch sprite2d instances
-        self.batch_sprite2d_instances(device, tex_cache_ref, sprite2d_collected);
+        {
+            flint_core::scope!("extract::shallow_wooze");
+            self.apply_shallow_wooze(device);
+        }
+
+        // The opaque statics that share a mesh and a material, as batches
+        // (#1824), after shallow wooze has marked its own; their pipelines
+        // the first frame a scene has one
+        let selected = self.selection_set();
+        let styled = &self.style_mask.by_entity;
+        let draw_scale = self.lod_settings().draw_distance_scale;
+        self.instancing.group(
+            &mut self.draws,
+            |id| styled.contains_key(&id) || selected.contains(&id),
+            draw_scale,
+        );
+        if self.instancing.any() {
+            self.pipelines.ensure_instanced(device, &self.layouts);
+            if let Some(sp) = &mut self.shadow_pass {
+                sp.ensure_instanced(device);
+            }
+        }
 
         // Drop cached resources nothing used this frame (despawned entities,
         // entities that changed shape/model).
+        flint_core::scope!("extract::retire_caches");
         let frame = self.extract_frame;
+        // What the features' items of the frame before carry (#1744): their
+        // `prepare` comes after, and touches this frame's
+        self.touch_feature_binds();
+        self.kept_draws
+            .retain_frame(frame, &mut self.draw_bind_cache);
         self.draw_bind_cache.retain_frame(frame);
-        self.skinned_bone_binds.retain(|_, b| b.touched == frame);
         self.ray_scene = Arc::new(ray_scene);
+
+        // Who each draw is, for a GPU debugger's draw markers (#1083)
+        if crate::gpu_labels::draws() {
+            self.draws.name_entities(|id| world.get_name(id));
+        }
 
         // Put texture cache back
         self.texture_cache = tex_cache;
-    }
-
-    /// Transform + material resources for one draw of `key`, created on
-    /// first use and reused afterwards; the material side is looked up again
-    /// when `material_key` changes, and shared with every other draw of the
-    /// same key (see `SharedMaterial`). Free-standing over the cache and pipeline so
-    /// callers holding other `self` fields borrowed can still use it.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn cached_binds<'a>(
-        cache: &'a mut DrawBindCache,
-        frame: u64,
-        device: &wgpu::Device,
-        pipeline: &RenderPipeline,
-        key: (flint_core::EntityId, u32),
-        transform_uniforms: &TransformUniforms,
-        material_uniforms: &MaterialUniforms,
-        material_key: u64,
-        base_color: &wgpu::TextureView,
-        normal: &wgpu::TextureView,
-        metallic_roughness: &wgpu::TextureView,
-        emissive: &wgpu::TextureView,
-    ) -> &'a CachedDrawBinds {
-        let shared = cache.materials.entry(material_key).or_insert_with(|| {
-            let (b, bg) = Self::create_material_bind_with_textures(
-                device,
-                pipeline,
-                material_uniforms,
-                base_color,
-                normal,
-                metallic_roughness,
-                emissive,
-            );
-            SharedMaterial {
-                buffer: Arc::new(b),
-                bind_group: Arc::new(bg),
-                touched: frame,
-            }
-        });
-        shared.touched = frame;
-        let (mb, mbg) = (shared.buffer.clone(), shared.bind_group.clone());
-        let entry = cache.draws.entry(key).or_insert_with(|| {
-            let (tb, tbg) = Self::create_transform_bind(device, pipeline, transform_uniforms);
-            CachedDrawBinds {
-                transform_buffer: Arc::new(tb),
-                transform_bind_group: Arc::new(tbg),
-                material_buffer: mb.clone(),
-                material_bind_group: mbg.clone(),
-                material_key,
-                touched: frame,
-            }
-        });
-        if entry.material_key != material_key {
-            entry.material_buffer = mb;
-            entry.material_bind_group = mbg;
-            entry.material_key = material_key;
-        }
-        entry.touched = frame;
-        entry
-    }
-
-    /// The uploaded box for `key`, building it with `build` on a miss.
-    pub(super) fn cached_box_mesh<'a>(
-        cache: &'a mut HashMap<u64, CachedBoxMesh>,
-        device: &wgpu::Device,
-        key: u64,
-        build: impl FnOnce() -> crate::primitives::Mesh,
-    ) -> &'a CachedBoxMesh {
-        cache.entry(key).or_insert_with(|| {
-            let mesh = build();
-            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Box Vertex Buffer (cached)"),
-                contents: bytemuck::cast_slice(&mesh.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Box Index Buffer (cached)"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            CachedBoxMesh {
-                vertex_buffer: Arc::new(vertex_buffer),
-                index_buffer: Arc::new(index_buffer),
-                index_count: mesh.indices.len() as u32,
-            }
-        })
-    }
-
-    /// A draw call over cached geometry and cached binds.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_from_cache(
-        vertex_buffer: &Arc<wgpu::Buffer>,
-        index_buffer: &Arc<wgpu::Buffer>,
-        index_count: u32,
-        is_wireframe: bool,
-        binds: &CachedDrawBinds,
-        model: [[f32; 4]; 4],
-        model_inv_transpose: [[f32; 4]; 4],
-        entity_id: flint_core::EntityId,
-        blend_mode: BlendMode,
-    ) -> DrawCall {
-        DrawCall {
-            vertex_buffer: vertex_buffer.clone(),
-            index_buffer: index_buffer.clone(),
-            index_count,
-            is_wireframe,
-            casts_shadow: true,
-            transform_buffer: binds.transform_buffer.clone(),
-            transform_bind_group: binds.transform_bind_group.clone(),
-            material_buffer: binds.material_buffer.clone(),
-            material_bind_group: binds.material_bind_group.clone(),
-            model,
-            model_inv_transpose,
-            entity_id: Some(entity_id),
-            blend_mode,
-            sort_depth: 0.0,
-            world_aabb: None,
-        }
-    }
-
-    /// Move opaque and transparent draws whose world bounds miss the camera
-    /// frustum into the culled lists. Wireframe draws and draws without
-    /// bounds always stay (ADR 0074).
-    fn cull_draws_to_camera(&mut self) {
-        let Some(frustum) = &self.camera_frustum else {
-            return;
-        };
-        let split = |draws: &mut Vec<DrawCall>, culled: &mut Vec<DrawCall>| {
-            let (keep, cull): (Vec<_>, Vec<_>) = draws
-                .drain(..)
-                .partition(|d| d.is_wireframe || draw_visible(d, frustum));
-            *draws = keep;
-            culled.extend(cull);
-        };
-        split(&mut self.entity_draws, &mut self.culled_entity_draws);
-        split(&mut self.transparent_draws, &mut self.culled_transparent_draws);
-    }
-
-    // ── Draw call factory methods ──
-
-    fn create_draw_call(
-        device: &wgpu::Device,
-        pipeline: &RenderPipeline,
-        mesh: &crate::primitives::Mesh,
-        is_wireframe: bool,
-        transform_uniforms: TransformUniforms,
-        material_uniforms: MaterialUniforms,
-        texture_cache: &TextureCache,
-    ) -> DrawCall {
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Vertex Buffer"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Index Buffer"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        let (transform_buffer, transform_bind_group) =
-            Self::create_transform_bind(device, pipeline, &transform_uniforms);
-        let (material_buffer, material_bind_group) =
-            Self::create_material_bind(device, pipeline, &material_uniforms, texture_cache);
-
-        DrawCall {
-            vertex_buffer: Arc::new(vertex_buffer),
-            index_buffer: Arc::new(index_buffer),
-            index_count: mesh.indices.len() as u32,
-            is_wireframe,
-            casts_shadow: true,
-            transform_buffer: Arc::new(transform_buffer),
-            transform_bind_group: Arc::new(transform_bind_group),
-            material_buffer: Arc::new(material_buffer),
-            material_bind_group: Arc::new(material_bind_group),
-            model: transform_uniforms.model,
-            model_inv_transpose: transform_uniforms.model_inv_transpose,
-            entity_id: None,
-            blend_mode: BlendMode::Alpha,
-            sort_depth: 0.0,
-            world_aabb: None,
-        }
-    }
-
-    /// A skinned draw's bind group over `bones`, the entity's own bone
-    /// buffer or the asset's shared one.
-    pub(super) fn create_bone_bind(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        bones: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: bones.as_entire_binding(),
-            }],
-            label: Some("Skinned Draw Bone Bind Group"),
-        })
-    }
-
-    fn create_transform_bind(
-        device: &wgpu::Device,
-        pipeline: &RenderPipeline,
-        uniforms: &TransformUniforms,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Transform Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[*uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &pipeline.transform_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-            label: Some("Transform Bind Group"),
-        });
-
-        (buffer, bind_group)
-    }
-
-    fn create_material_bind(
-        device: &wgpu::Device,
-        pipeline: &RenderPipeline,
-        uniforms: &MaterialUniforms,
-        texture_cache: &TextureCache,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        Self::create_material_bind_with_textures(
-            device,
-            pipeline,
-            uniforms,
-            &texture_cache.default_white.view,
-            &texture_cache.default_normal.view,
-            &texture_cache.default_metallic_roughness.view,
-            &texture_cache.default_white.view,
-        )
-    }
-
-    fn create_material_bind_with_textures(
-        device: &wgpu::Device,
-        pipeline: &RenderPipeline,
-        uniforms: &MaterialUniforms,
-        base_color_view: &wgpu::TextureView,
-        normal_view: &wgpu::TextureView,
-        mr_view: &wgpu::TextureView,
-        emissive_view: &wgpu::TextureView,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Material Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[*uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &pipeline.material_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(base_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(normal_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(mr_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(emissive_view),
-                },
-            ],
-            label: Some("Material Bind Group"),
-        });
-
-        (buffer, bind_group)
-    }
-
-    /// Resolve a texture reference, returning the view, sampler, and whether a real texture was found
-    fn resolve_texture<'a>(
-        cache: &'a TextureCache,
-        name: Option<&str>,
-        default: &'a crate::texture_cache::GpuTexture,
-    ) -> (&'a wgpu::TextureView, &'a wgpu::Sampler, bool) {
-        if let Some(name) = name {
-            if let Some(gpu_tex) = cache.get(name) {
-                return (&gpu_tex.view, &gpu_tex.sampler, true);
-            }
-        }
-        (&default.view, &default.sampler, false)
-    }
-
-    fn create_light_bind(
-        device: &wgpu::Device,
-        pipeline: &RenderPipeline,
-        uniforms: &LightUniforms,
-        shadow_pass: &ShadowPass,
-    ) -> (wgpu::Buffer, wgpu::BindGroup) {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Light Uniform Buffer"),
-            contents: bytemuck::cast_slice(&[*uniforms]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &pipeline.light_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_pass.shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadow_pass.shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: shadow_pass.shadow_uniforms_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&pipeline.material_sampler),
-                },
-            ],
-            label: Some("Light Bind Group"),
-        });
-
-        (buffer, bind_group)
-    }
-
-    // ── Ocean extraction ──
-
-    /// Extract the first `ocean` component from the world. The wave spectrum
-    /// is regenerated only when simulation params change (cheap: N sin/cos
-    /// coefficient sets), so live-tweaking any field takes effect next frame.
-    fn extract_ocean_from_world(&mut self, world: &FlintWorld) {
-        self.ocean_active = false;
-        for &entity_id in world.entities_with_component(comp::OCEAN) {
-            let ocean_comp = world
-                .get_components(entity_id)
-                .and_then(|components| components.get(comp::OCEAN).cloned());
-            let Some(ocean_comp) = ocean_comp else {
-                continue;
-            };
-
-            let params = flint_core::ocean::OceanParams::from_component(&ocean_comp);
-            let needs_regen = self
-                .ocean_spectrum
-                .as_ref()
-                .map(|s| s.params != params)
-                .unwrap_or(true);
-            if needs_regen {
-                self.ocean_spectrum = Some(flint_core::ocean::WaveSpectrum::generate(&params));
-            }
-            self.ocean_visuals = crate::ocean_pipeline::OceanVisuals::from_component(&ocean_comp);
-            self.ocean_active = self.ocean_pipeline.is_some();
-            break; // one ocean per scene
-        }
-    }
-
-    // ── Water bodies (ADR 0094) ──
-
-    /// Whether any water draws this frame: the sea, or a body.
-    pub(crate) fn water_active(&self) -> bool {
-        self.ocean_active || self.has_water_bodies()
-    }
-
-    fn has_water_bodies(&self) -> bool {
-        self.ocean_pipeline.is_some()
-            && (!self.water_bodies.is_empty()
-                || self.scene_water_bodies.values().any(|(_, b)| b.is_some()))
-    }
-
-    /// Every body to draw this frame: the scene's, then the game's.
-    pub(crate) fn water_bodies_to_draw(
-        &self,
-    ) -> impl Iterator<Item = &crate::water_body::GpuWaterBody> {
-        self.scene_water_bodies
-            .values()
-            .filter_map(|(_, b)| b.as_ref())
-            .chain(self.water_bodies.values())
-    }
-
-    fn build_water_body(
-        &self,
-        device: &wgpu::Device,
-        label: &str,
-        mesh: &crate::water_body::WaterBodyMesh,
-        look: crate::water_body::WaterBodyLook,
-    ) -> Result<crate::water_body::GpuWaterBody, String> {
-        let (Some(op), Some(ocean_buf)) = (&self.ocean_pipeline, &self.ocean_uniform_buffer) else {
-            return Err("this device has no ocean pipeline".into());
-        };
-        mesh.validate()?;
-        if mesh.indices.is_empty() {
-            return Err("water body has no triangles".into());
-        }
-        Ok(crate::water_body::GpuWaterBody::new(
-            device,
-            &op.ocean_bind_group_layout,
-            ocean_buf,
-            label,
-            mesh,
-            look,
-        ))
-    }
-
-    /// Build the bodies `water_body` components describe. A body is rebuilt
-    /// only when its component changes, and dropped with its entity.
-    fn extract_water_bodies_from_world(&mut self, world: &FlintWorld, device: &wgpu::Device) {
-        let mut seen = std::collections::BTreeSet::new();
-        for &entity_id in world.entities_with_component(comp::WATER_BODY) {
-            let Some(components) = world.get_components(entity_id) else {
-                continue;
-            };
-            let Some(value) = components.get(comp::WATER_BODY) else {
-                continue;
-            };
-            let name = world
-                .get_name(entity_id)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{entity_id:?}"));
-            seen.insert(name.clone());
-            if self
-                .scene_water_bodies
-                .get(&name)
-                .is_some_and(|(v, _)| v == value)
-            {
-                continue;
-            }
-            let look = crate::water_body::WaterBodyLook::from_component(value);
-            let body = crate::water_body::mesh_from_component(value)
-                .and_then(|mesh| self.build_water_body(device, &name, &mesh, look));
-            let body = match body {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    tracing::warn!("water_body `{name}`: {e}");
-                    None
-                }
-            };
-            self.scene_water_bodies.insert(name, (value.clone(), body));
-        }
-        self.scene_water_bodies
-            .retain(|name, _| seen.contains(name));
-
-        // Bodies take the sea's look and waves; a scene with bodies and no
-        // ocean gets the default ocean's.
-        if !self.ocean_active && self.has_water_bodies() && self.ocean_spectrum.is_none() {
-            self.ocean_spectrum = Some(flint_core::ocean::WaveSpectrum::generate(
-                &flint_core::ocean::OceanParams::default(),
-            ));
-        }
     }
 
     /// Lay a ground fog on the floors of `fog`'s map (ADR 0106), replacing
@@ -3588,161 +1272,26 @@ impl SceneRenderer {
         self.ground_fog.is_some()
     }
 
-    /// Draw water on a game's own mesh (ADR 0094): a lake at its level, a
-    /// river down a valley. It shades as the sea does, with the body's own
-    /// tint, wave scale and flow, and the sea's (or the default ocean's)
-    /// foam, refraction and reflection. Replaces any body set with this
-    /// `id`. Errs when the mesh's indices are bad or it has no triangles.
-    pub fn set_water_body(
-        &mut self,
-        device: &wgpu::Device,
-        id: &str,
-        mesh: &crate::water_body::WaterBodyMesh,
-        look: crate::water_body::WaterBodyLook,
-    ) -> Result<(), String> {
-        let body = self.build_water_body(device, id, mesh, look)?;
-        self.water_bodies.insert(id.to_string(), body);
-        if !self.ocean_active && self.ocean_spectrum.is_none() {
-            self.ocean_spectrum = Some(flint_core::ocean::WaveSpectrum::generate(
-                &flint_core::ocean::OceanParams::default(),
-            ));
-        }
-        Ok(())
-    }
+    // ── Lighting levers (LightState, ADR 0118) ──
 
-    /// Change a body's look and keep its mesh. Returns whether it existed.
-    pub fn set_water_body_look(
-        &mut self,
-        id: &str,
-        look: crate::water_body::WaterBodyLook,
-    ) -> bool {
-        match self.water_bodies.get_mut(id) {
-            Some(b) => {
-                b.look = look;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Remove the body set with `id`. Returns whether it existed.
-    pub fn remove_water_body(&mut self, id: &str) -> bool {
-        self.water_bodies.remove(id).is_some()
-    }
-
-    /// Remove every body a game set (the scene's own stay).
-    pub fn clear_water_bodies(&mut self) {
-        self.water_bodies.clear();
-    }
-
-    // ── Contact foam extraction ──
-
-    /// Extract the first `ocean_contact` entity: hull center/yaw/extents for
-    /// the splash ring, plus hull velocity differentiated across frames
-    /// (drift + heave both count as impact against the moving water).
-    fn extract_ocean_contact_from_world(&mut self, world: &FlintWorld) {
-        use flint_core::toml_util::{toml_f32, toml_vec3};
-        self.ocean_contact = None;
-        for &entity_id in world.entities_with_component(comp::OCEAN_CONTACT) {
-            let Some(components) = world.get_components(entity_id) else {
-                continue;
-            };
-            let Some(contact) = components.get(comp::OCEAN_CONTACT) else {
-                continue;
-            };
-            let Some(tf) = components.get(comp::TRANSFORM) else {
-                continue;
-            };
-
-            let pos = tf.get("position").and_then(toml_vec3).unwrap_or([0.0; 3]);
-            let rot = tf.get("rotation").and_then(toml_vec3).unwrap_or([0.0; 3]);
-            let yaw = rot[1].to_radians(); // engine Euler is degrees; Y = yaw
-            let half_x = contact.get("half_x").and_then(toml_f32).unwrap_or(1.0);
-            let half_z = contact.get("half_z").and_then(toml_f32).unwrap_or(1.0);
-
-            self.ocean_contact = Some((
-                [pos[0], pos[2], yaw.cos(), yaw.sin()],
-                [half_x.max(0.01), half_z.max(0.01)],
-            ));
-
-            // Hull velocity on the same clock as the waves. Clamped against
-            // teleports/scene loads, lightly smoothed against frame jitter.
-            if let Some((prev_t, prev_pos)) = self.ocean_contact_prev {
-                let dt = (self.ocean_time - prev_t) as f32;
-                if dt > 1e-4 {
-                    let k = (10.0 * dt).min(1.0);
-                    for i in 0..3 {
-                        let v = ((pos[i] - prev_pos[i]) / dt).clamp(-5.0, 5.0);
-                        self.ocean_contact_vel[i] += (v - self.ocean_contact_vel[i]) * k;
-                    }
-                }
-            }
-            self.ocean_contact_prev = Some((self.ocean_time, pos));
-            break; // one contact hull per scene
-        }
-        if self.ocean_contact.is_none() {
-            self.ocean_contact_prev = None;
-            self.ocean_contact_vel = [0.0; 3];
-        }
-    }
-
-    // ── Sky extraction ──
-
-    /// Extract the first `sky` component. When present, the procedural sky
-    /// replaces the texture skybox, and its optional ambient fields override
-    /// the hemisphere ambient in the light uniforms (so a time-of-day script
-    /// can darken nights by writing component fields).
-    fn extract_sky_from_world(&mut self, world: &FlintWorld) {
-        self.sky_active = false;
-        for &entity_id in world.entities_with_component(comp::SKY) {
-            let sky_comp = world
-                .get_components(entity_id)
-                .and_then(|components| components.get(comp::SKY).cloned());
-            let Some(sky_comp) = sky_comp else { continue };
-
-            self.sky_params = crate::sky_pipeline::SkyParams::from_component(&sky_comp);
-            if let Some(ambient_sky) = self.sky_params.ambient_sky {
-                self.light_uniforms.ambient_sky = ambient_sky;
-            }
-            if let Some(ambient_ground) = self.sky_params.ambient_ground {
-                self.light_uniforms.ambient_ground = ambient_ground;
-            }
-            self.sky_active = self.sky_pipeline.is_some();
-            break;
-        }
-    }
-
-    // ── Light extraction ──
-
-    /// Extract light entities from the world and update the light uniform buffer
     /// Override the hemisphere ambient colors (linear RGB). Scenes set this
     /// via `[environment] ambient_sky / ambient_ground`; when never called,
     /// the built-in default ambient is byte-identical to prior behavior.
     pub fn set_ambient(&mut self, sky: [f32; 3], ground: [f32; 3]) {
-        self.ambient_override = Some((sky, ground));
-        self.apply_ambient_override();
+        self.lights.set_ambient(sky, ground);
     }
 
     /// Clear any scene-authored ambient override, restoring the built-in
     /// default (needed on scene transitions so an old scene's ambient never
     /// leaks into a scene that doesn't author one).
     pub fn reset_ambient(&mut self) {
-        self.ambient_override = None;
-        self.diffuse_wrap_override = None;
-        self.oren_nayar_override = None;
-        self.sheen_override = None;
-        let [sr, sg, sb] = LightUniforms::DEFAULT_AMBIENT_SKY;
-        let [gr, gg, gb] = LightUniforms::DEFAULT_AMBIENT_GROUND;
-        self.light_uniforms.ambient_sky = [sr, sg, sb, 1.0];
-        self.light_uniforms.ambient_ground = [gr, gg, gb, 1.0];
-        self.light_uniforms.sheen_color_strength = [0.0; 4];
+        self.lights.reset_ambient();
     }
 
     /// Soften the diffuse terminator (0 = physically sharp / legacy shading).
     /// Scenes set this via `[environment] diffuse_wrap`.
     pub fn set_diffuse_wrap(&mut self, wrap: f32) {
-        self.diffuse_wrap_override = Some(wrap.max(0.0));
-        self.apply_ambient_override();
+        self.lights.set_diffuse_wrap(wrap);
     }
 
     /// Blend the diffuse term from Lambert toward the Fujii Oren-Nayar
@@ -3750,1105 +1299,22 @@ impl SceneRenderer {
     /// comes from material roughness). Scenes set this via
     /// `[environment] oren_nayar` (ADR 0048).
     pub fn set_oren_nayar(&mut self, blend: f32) {
-        self.oren_nayar_override = Some(blend.max(0.0));
-        self.apply_ambient_override();
+        self.lights.set_oren_nayar(blend);
     }
 
     /// Tinted Charlie-sheen rim: `color` is a linear RGB tint, `strength`
     /// 0..~0.3 (0 = exact legacy shading). Scenes set this via
     /// `[environment] sheen_color / sheen_strength` (ADR 0048).
     pub fn set_sheen(&mut self, color: [f32; 3], strength: f32) {
-        self.sheen_override = Some((color, strength.max(0.0)));
-        self.apply_ambient_override();
+        self.lights.set_sheen(color, strength);
     }
 
     /// Snapshot of the current lighting-lever state (overrides if set, else
     /// the built-in neutral defaults). Read by the render debug panel.
     pub fn lighting_levers(&self) -> LightingLevers {
-        let (ambient_sky, ambient_ground) = self.ambient_override.unwrap_or((
-            LightUniforms::DEFAULT_AMBIENT_SKY,
-            LightUniforms::DEFAULT_AMBIENT_GROUND,
-        ));
-        let (sheen_color, sheen_strength) = self.sheen_override.unwrap_or(([0.0; 3], 0.0));
-        LightingLevers {
-            ambient_sky,
-            ambient_ground,
-            diffuse_wrap: self.diffuse_wrap_override.unwrap_or(0.0),
-            oren_nayar: self.oren_nayar_override.unwrap_or(0.0),
-            sheen_color,
-            sheen_strength,
-        }
+        self.lights.levers()
     }
-
-    fn apply_ambient_override(&mut self) {
-        if let Some((sky, ground)) = self.ambient_override {
-            self.light_uniforms.ambient_sky = [sky[0], sky[1], sky[2], 1.0];
-            self.light_uniforms.ambient_ground = [ground[0], ground[1], ground[2], 1.0];
-        }
-        if let Some(wrap) = self.diffuse_wrap_override {
-            // Shader decodes wrap = ambient_sky.w - 1.0
-            self.light_uniforms.ambient_sky[3] = 1.0 + wrap;
-        }
-        if let Some(oren) = self.oren_nayar_override {
-            // Shader decodes oren = ambient_ground.w - 1.0
-            self.light_uniforms.ambient_ground[3] = 1.0 + oren;
-        }
-        if let Some((color, strength)) = self.sheen_override {
-            self.light_uniforms.sheen_color_strength = [color[0], color[1], color[2], strength];
-        }
-    }
-
-    fn extract_lights_from_world(&mut self, world: &FlintWorld) {
-        let mut dir_count = 0u32;
-        let mut point_count = 0u32;
-        let mut spot_count = 0u32;
-        let mut directionals = [DirectionalLight::default(); MAX_DIRECTIONAL_LIGHTS];
-        let mut points = [PointLight::default(); MAX_POINT_LIGHTS];
-        let mut spots = [SpotLight::default(); MAX_SPOT_LIGHTS];
-
-        // Deterministic iteration: the component index is a HashSet whose
-        // order changes per process, which silently reassigned the one
-        // shadow-casting directional slot (index 0) between runs. Sort by
-        // entity name (then id) so light order is stable and authored.
-        let mut light_entities: Vec<_> = world
-            .entities_with_component(comp::LIGHT)
-            .iter()
-            .copied()
-            .collect();
-        light_entities.sort_by(|a, b| {
-            world
-                .get_name(*a)
-                .unwrap_or("")
-                .cmp(world.get_name(*b).unwrap_or(""))
-                .then(a.cmp(b))
-        });
-
-        for entity_id in light_entities {
-            let light_component = world
-                .get_components(entity_id)
-                .and_then(|components| components.get(comp::LIGHT).cloned());
-
-            if let Some(light) = light_component {
-                let light_type = light
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("directional");
-
-                let color = Self::extract_light_vec3(&light, "color").unwrap_or([1.0, 1.0, 1.0]);
-                let intensity = light.get("intensity").and_then(toml_f32).unwrap_or(1.0);
-
-                match light_type {
-                    "directional" => {
-                        if (dir_count as usize) < MAX_DIRECTIONAL_LIGHTS {
-                            let direction = Self::extract_light_vec3(&light, "direction")
-                                .unwrap_or([0.0, -1.0, 0.0]);
-                            let volumetric_intensity = light
-                                .get("volumetric_intensity")
-                                .and_then(toml_f32)
-                                .unwrap_or(0.0);
-                            let volumetric_color =
-                                Self::extract_light_vec3(&light, "volumetric_color")
-                                    .unwrap_or(color);
-                            // Apparent source angular size, authored in
-                            // degrees (sun ~0.5, softbox 2-5); drives PCSS
-                            // penumbra (ADR 0056). Stored in radians.
-                            let angular_size = light
-                                .get("angular_size")
-                                .and_then(toml_f32)
-                                .unwrap_or(0.0)
-                                .to_radians();
-                            directionals[dir_count as usize] = DirectionalLight {
-                                direction,
-                                volumetric_intensity,
-                                color,
-                                intensity,
-                                volumetric_color,
-                                angular_size,
-                            };
-                            dir_count += 1;
-                        }
-                    }
-                    "point" => {
-                        if (point_count as usize) < MAX_POINT_LIGHTS {
-                            let light_pos =
-                                world.get_world_position(entity_id).unwrap_or(Vec3::ZERO);
-                            let radius = light
-                                .get("range")
-                                .or_else(|| light.get("radius"))
-                                .and_then(toml_f32)
-                                .unwrap_or(10.0);
-                            let source_radius =
-                                light.get("source_radius").and_then(toml_f32).unwrap_or(0.0);
-                            points[point_count as usize] = PointLight {
-                                position: [light_pos.x, light_pos.y, light_pos.z],
-                                radius,
-                                color,
-                                intensity,
-                                source_radius,
-                                _pad0: 0.0,
-                                _pad1: 0.0,
-                                _pad2: 0.0,
-                            };
-                            point_count += 1;
-                        }
-                    }
-                    "spot" => {
-                        if (spot_count as usize) < MAX_SPOT_LIGHTS {
-                            let light_pos =
-                                world.get_world_position(entity_id).unwrap_or(Vec3::ZERO);
-                            let direction = Self::extract_light_vec3(&light, "direction")
-                                .unwrap_or([0.0, -1.0, 0.0]);
-                            let radius = light
-                                .get("range")
-                                .or_else(|| light.get("radius"))
-                                .and_then(toml_f32)
-                                .unwrap_or(10.0);
-                            let inner_angle =
-                                light.get("inner_angle").and_then(toml_f32).unwrap_or(0.3);
-                            let outer_angle =
-                                light.get("outer_angle").and_then(toml_f32).unwrap_or(0.5);
-                            let source_radius =
-                                light.get("source_radius").and_then(toml_f32).unwrap_or(0.0);
-                            spots[spot_count as usize] = SpotLight {
-                                position: [light_pos.x, light_pos.y, light_pos.z],
-                                radius,
-                                direction,
-                                inner_angle,
-                                color,
-                                outer_angle,
-                                intensity,
-                                source_radius,
-                                _pad1: 0.0,
-                                _pad2: 0.0,
-                            };
-                            spot_count += 1;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Strongest directional casts the shadows: only index 0 gets CSM, so
-        // put the highest-intensity directional first (sun over fill),
-        // independent of entity naming. Stable sort keeps name order on ties.
-        directionals[..dir_count as usize].sort_by(|a, b| {
-            b.intensity
-                .partial_cmp(&a.intensity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // If no lights found in scene, use defaults
-        if dir_count == 0 && point_count == 0 && spot_count == 0 {
-            self.light_uniforms = LightUniforms::default_scene_lights();
-            self.apply_ambient_override();
-        } else {
-            self.light_uniforms.directional_lights = directionals;
-            self.light_uniforms.point_lights = points;
-            self.light_uniforms.spot_lights = spots;
-            self.light_uniforms.directional_count = dir_count;
-            self.light_uniforms.point_count = point_count;
-            self.light_uniforms.spot_count = spot_count;
-        }
-    }
-
-    fn extract_light_vec3(table: &toml::Value, key: &str) -> Option<[f32; 3]> {
-        let arr = table.get(key)?.as_array()?;
-        if arr.len() >= 3 {
-            let x = arr[0]
-                .as_float()
-                .or_else(|| arr[0].as_integer().map(|i| i as f64))? as f32;
-            let y = arr[1]
-                .as_float()
-                .or_else(|| arr[1].as_integer().map(|i| i as f64))? as f32;
-            let z = arr[2]
-                .as_float()
-                .or_else(|| arr[2].as_integer().map(|i| i as f64))? as f32;
-            Some([x, y, z])
-        } else {
-            None
-        }
-    }
-
-    // ── Render entry points ──
-
-    /// Render the scene using a RenderContext (windowed mode)
-    pub fn render(
-        &mut self,
-        context: &RenderContext,
-        camera: &Camera,
-        view: &wgpu::TextureView,
-    ) -> Result<(), wgpu::SurfaceError> {
-        if self.device_lost {
-            return Ok(());
-        }
-        self.render_to(
-            &context.device,
-            &context.queue,
-            &context.depth_view,
-            camera,
-            view,
-        );
-        Ok(())
-    }
-
-    /// Resize post-processing resources (call on window resize).
-    /// `width` x `height` is the surface's size; the HDR chain is that at the
-    /// render scale.
-    pub fn resize_postprocess(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.surface_size = (width, height);
-        let (w, h) = crate::render_scale::scaled_size(width, height, self.render_scale);
-        self.postprocess_resources = Some(PostProcessResources::new(
-            device,
-            w,
-            h,
-            self.postprocess_config.kuwahara_enabled,
-        ));
-        // Below the surface's size the scene keeps a depth buffer of its own
-        // (#122); at scale 1 it draws into the caller's, as it always has.
-        if (w, h) == (width, height) {
-            self.scaled_depth = None;
-            self.depth_upscale = None;
-        } else {
-            let depth = crate::render_scale::ScaledDepth::new(device, w, h);
-            self.depth_upscale = Some(crate::render_scale::DepthUpscale::new(device, &depth));
-            self.scaled_depth = Some(std::sync::Arc::new(depth));
-        }
-        // The recreated resources drop the FXAA intermediate; re-allocate it
-        // at the new size when the pass is active (ADR 0050).
-        self.ensure_fxaa_resources(device);
-    }
-
-    /// Draw the scene at `scale` of the surface's size on each side, and
-    /// upscale it in the composite pass (#122). What's drawn over the
-    /// finished frame (world lines, world text, the HUD) stays at the
-    /// surface's size. Clamped to [`MIN_RENDER_SCALE`]`..=1`; 1, the
-    /// default, draws the scene exactly as before. Rebuilds the HDR chain
-    /// when the size it gives changes.
-    ///
-    /// [`MIN_RENDER_SCALE`]: crate::MIN_RENDER_SCALE
-    pub fn set_render_scale(&mut self, device: &wgpu::Device, scale: f32) {
-        let scale = crate::render_scale::clamp_render_scale(scale);
-        if scale == self.render_scale {
-            return;
-        }
-        let (width, height) = self.surface_size;
-        let before = crate::render_scale::scaled_size(width, height, self.render_scale);
-        self.render_scale = scale;
-        if crate::render_scale::scaled_size(width, height, scale) != before {
-            self.resize_postprocess(device, width, height);
-        }
-    }
-
-    /// The render scale [`set_render_scale`](Self::set_render_scale) set.
-    pub fn render_scale(&self) -> f32 {
-        self.render_scale
-    }
-
-    /// The size the scene is drawn at: the HDR chain's, which is the
-    /// surface's at scale 1.
-    pub fn scene_size(&self) -> (u32, u32) {
-        self.postprocess_resources
-            .as_ref()
-            .map_or(self.surface_size, |r| (r.width, r.height))
-    }
-
-    /// Ensure FXAA GPU resources exist (call after enabling FXAA at runtime
-    /// and after resize). No-op when `fxaa` is disabled — the default-off
-    /// path allocates nothing (ADR 0050, Kuwahara lazy pattern).
-    pub fn ensure_fxaa_resources(&mut self, device: &wgpu::Device) {
-        if !self.postprocess_config.fxaa_enabled {
-            return;
-        }
-        if let Some(pp) = &mut self.postprocess_pipeline {
-            if pp.fxaa.is_none() {
-                pp.fxaa = Some(crate::postprocess::FxaaPipeline::new(
-                    device,
-                    self.surface_format,
-                ));
-            }
-        }
-        if let Some(resources) = &mut self.postprocess_resources {
-            if resources.fxaa.is_none() {
-                let (w, h) = (resources.width, resources.height);
-                resources.fxaa = Some(crate::postprocess::FxaaResources::new(
-                    device,
-                    w,
-                    h,
-                    self.surface_format,
-                ));
-            }
-        }
-    }
-
-    /// Get the current post-processing configuration.
-    pub fn post_process_config(&self) -> &PostProcessConfig {
-        &self.postprocess_config
-    }
-
-    /// Set the post-processing configuration.
-    pub fn set_post_process_config(&mut self, config: PostProcessConfig) {
-        self.postprocess_config = config;
-    }
-
-    /// Ensure Kuwahara GPU resources exist (call after enabling kuwahara at runtime).
-    /// Creates pipelines and textures on demand if they haven't been allocated yet.
-    pub fn ensure_kuwahara_resources(&mut self, device: &wgpu::Device, _queue: &wgpu::Queue) {
-        if !self.postprocess_config.kuwahara_enabled {
-            return;
-        }
-
-        // Create only the Kuwahara pipelines (not the entire PostProcessPipeline).
-        // Uses catch_unwind because some GPU drivers (Intel Skylake) crash with
-        // unrecoverable device loss when compiling these shaders.
-        if let Some(pp) = &mut self.postprocess_pipeline {
-            if pp.kuwahara.is_none() {
-                use std::panic::{catch_unwind, AssertUnwindSafe};
-                let device_ptr = device as *const wgpu::Device;
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: device_ptr is valid for the duration of this closure
-                    let dev = unsafe { &*device_ptr };
-                    crate::postprocess::KuwaharaPipelines::new(dev)
-                }));
-                match result {
-                    Ok(pipelines) => pp.kuwahara = Some(pipelines),
-                    Err(_) => {
-                        tracing::warn!(
-                            "Kuwahara filter unavailable: GPU driver crashed during \
-                             shader compilation. Try updating your graphics drivers."
-                        );
-                        self.postprocess_config.kuwahara_enabled = false;
-                        self.device_lost = true;
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Create only the Kuwahara textures (not the entire PostProcessResources)
-        if let Some(resources) = &mut self.postprocess_resources {
-            if resources.kuwahara.is_none() {
-                let (w, h) = (resources.width, resources.height);
-                resources.kuwahara = Some(crate::postprocess::KuwaharaTextures::new(device, w, h));
-            }
-        }
-    }
-
-    /// Validate the configured MSAA sample count (ADR 0058): 1 or 4;
-    /// anything else clamps to 1 with a warning.
-    fn resolve_sample_count(requested: u32) -> u32 {
-        match requested {
-            1 | 4 => requested,
-            other => {
-                tracing::warn!(
-                    "Unsupported MSAA sample count {} - falling back to 1 (supported: 1, 4)",
-                    other
-                );
-                1
-            }
-        }
-    }
-
-    /// Lazily (re)create the MSAA color+depth targets at the given size.
-    fn ensure_msaa_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if let Some((_, _, w, h)) = &self.msaa_color {
-            if *w == width && *h == height {
-                return;
-            }
-        }
-        let color = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("MSAA Scene Color"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: self.sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("MSAA Scene Depth"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: self.sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
-        self.msaa_color = Some((color, color_view, width, height));
-        self.msaa_depth = Some((depth, depth_view));
-    }
-
-    /// Lazily create the sample-0 depth-resolve pipeline (ADR 0058).
-    fn ensure_depth_resolve_pipeline(&mut self, device: &wgpu::Device) {
-        if self.depth_resolve_pipeline.is_some() {
-            return;
-        }
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Depth Resolve Shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../depth_resolve.wgsl").into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Depth Resolve Bind Group Layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: true,
-                },
-                count: None,
-            }],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Depth Resolve Pipeline Layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Depth Resolve Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fullscreen"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_resolve"),
-                targets: &[],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Always,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        self.depth_resolve_layout = Some(layout);
-        self.depth_resolve_pipeline = Some(pipeline);
-    }
-
-    /// Copy sample 0 of the MSAA depth into a single-sample depth view via
-    /// a fullscreen frag-depth pass, so SSAO/DoF/fog/volumetric/ocean-grab
-    /// consumers stay unchanged (ADR 0058).
-    fn resolve_depth_into(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        target_depth_view: &wgpu::TextureView,
-    ) {
-        let (pipeline, layout) = match (&self.depth_resolve_pipeline, &self.depth_resolve_layout) {
-            (Some(p), Some(l)) => (p, l),
-            _ => return,
-        };
-        let msaa_depth_view = match &self.msaa_depth {
-            Some((_, v)) => v,
-            None => return,
-        };
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Depth Resolve Bind Group"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(msaa_depth_view),
-            }],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Depth Resolve Pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: target_depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
-    }
-
-    // ── Slim render_to: orchestrates shadow → uniforms → main pass → postprocess ──
-
-    /// Render the scene to an arbitrary texture view with explicit device/queue/depth
-    #[profiling::function]
-    pub fn render_to(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        depth_view: &wgpu::TextureView,
-        camera: &Camera,
-        target_view: &wgpu::TextureView,
-    ) {
-        if self.device_lost {
-            return;
-        }
-        // Taken for the frame, so the phases can be scoped while self is
-        // borrowed; put back at the end (ADR 0108).
-        let mut gpu_timer = self.gpu_timer.take();
-        // Below render scale 1 the scene draws against a depth buffer of
-        // its own size, copied into the caller's once the frame is drawn
-        // (#122). Every scene pass and effect below sees that one.
-        let surface_depth_view = depth_view;
-        let scaled_depth = self.scaled_depth.clone();
-        let depth_view = scaled_depth.as_ref().map_or(depth_view, |d| &d.view);
-        let clear_color = wgpu::Color {
-            r: self.clear_color[0] as f64,
-            g: self.clear_color[1] as f64,
-            b: self.clear_color[2] as f64,
-            a: self.clear_color[3] as f64,
-        };
-        let view_proj = camera.view_projection_matrix();
-        self.camera_frustum = Some(crate::frustum::Frustum::from_view_projection(&view_proj));
-
-        // Draws an earlier render_to culled (another camera, same extract)
-        // come back for the shadow pass and this camera's test.
-        self.entity_draws.append(&mut self.culled_entity_draws);
-        self.transparent_draws
-            .append(&mut self.culled_transparent_draws);
-
-        // Count visible terrain chunks for stats
-        self.terrain_visible_chunks = if let Some(ref frustum) = self.camera_frustum {
-            self.terrain_draws
-                .iter()
-                .filter(|d| frustum.aabb_visible(d.aabb_min, d.aabb_max))
-                .count() as u32
-        } else {
-            self.terrain_draws.len() as u32
-        };
-
-        let camera_pos = camera.position_array();
-        let debug_mode_u32 = self.debug_state.mode.as_u32();
-        let wireframe_only = self.debug_state.mode == DebugMode::WireframeOnly;
-
-        // Update light uniforms
-        queue.write_buffer(
-            &self.light_buffer,
-            0,
-            bytemuck::cast_slice(&[self.light_uniforms]),
-        );
-
-        // Grass compute (ADR 0092): scatters this camera's blades, culled to
-        // its view, and counts them into the indirect draw arguments. It goes
-        // before the shadow pass so the cascades cast this frame's blades.
-        // Nothing waits on it: the draws read the count on the GPU, and the
-        // stats get it a frame or so late.
-        self.grass_drawing = false;
-        if self.grass_needs_realloc {
-            if let Some(config) = self.grass_config.clone() {
-                self.reload_grass_config(device, config);
-            }
-        }
-        if self.grass_config.as_ref().is_some_and(|c| c.enabled) {
-            let mut compute_encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Grass Compute Encoder"),
-                });
-            let grass_time = self.grass_time;
-            let scope = gpu_timer
-                .as_mut()
-                .map(|t| t.begin(&mut compute_encoder, "Grass"));
-            self.dispatch_grass_compute(device, queue, &mut compute_encoder, camera, grass_time);
-            if let (Some(timer), Some(scope)) = (gpu_timer.as_mut(), scope) {
-                timer.end(&mut compute_encoder, scope);
-            }
-            queue.submit(std::iter::once(compute_encoder.finish()));
-            if let Some(readback) = &mut self.grass_count_readback {
-                readback.start_map();
-            }
-        } else {
-            self.grass_instance_count = 0;
-        }
-
-        // Shadow pass: render depth from light perspective. It sees every
-        // draw (culled per cascade), since a caster outside the view can
-        // still shadow what's in it.
-        let scope = gpu_timer
-            .as_mut()
-            .map(|t| t.begin_submit(device, queue, "Shadows"));
-        self.render_shadow_pass(device, queue, camera, camera_pos);
-        if let (Some(timer), Some(scope)) = (gpu_timer.as_mut(), scope) {
-            timer.end_submit(device, queue, scope);
-        }
-
-        // Set aside draws outside the camera frustum for the rest of the frame.
-        self.cull_draws_to_camera();
-
-        // All scene pipelines target Rgba16Float, so we always render to the HDR
-        // buffer and composite to sRGB.
-        let has_postprocess =
-            self.postprocess_pipeline.is_some() && self.postprocess_resources.is_some();
-
-        // Shader-side tonemapping is always OFF when compositing through the HDR
-        // buffer (the composite pass handles ACES + gamma).
-        let tonemapping_u32: u32 = if !has_postprocess && self.tonemapping_enabled {
-            1
-        } else {
-            0
-        };
-
-        // Grab-pass refraction runs only with an active ocean + postprocess
-        // (the HDR buffer is what gets snapshotted) in normal render mode.
-        // Water bodies refract through the same grab (ADR 0094).
-        self.ocean_grab_this_frame = self.water_active()
-            && has_postprocess
-            && !wireframe_only
-            && self.ocean_pipeline.is_some();
-        self.ocean_camera_near_far = (camera.near, camera.far);
-        if self.ocean_grab_this_frame {
-            let (w, h) = {
-                let res = self.postprocess_resources.as_ref().unwrap();
-                (res.width, res.height)
-            };
-            self.ensure_ocean_grab_resources(device, w, h);
-            if self.ocean_grab_bind_group.is_none() {
-                self.ocean_grab_this_frame = false;
-            }
-        }
-
-        // Update all per-frame uniforms and sort transparent draws
-        self.update_per_frame_uniforms(
-            queue,
-            view_proj,
-            camera_pos,
-            debug_mode_u32,
-            tonemapping_u32,
-            camera,
-        );
-
-        // MSAA (ADR 0058): scene passes draw into MSAA color/depth and
-        // resolve color into the HDR buffer; depth resolves (sample 0) into
-        // the caller's depth view after each opaque phase so every existing
-        // depth consumer stays single-sample. Requires the HDR chain (both
-        // constructors always build it).
-        let msaa_active = self.sample_count > 1 && has_postprocess;
-        if msaa_active {
-            let (w, h) = {
-                let res = self.postprocess_resources.as_ref().unwrap();
-                (res.width, res.height)
-            };
-            self.ensure_msaa_targets(device, w, h);
-            self.ensure_depth_resolve_pipeline(device);
-        }
-
-        // Choose render target: HDR buffer or direct to surface
-        let scene_target_view = if has_postprocess {
-            &self.postprocess_resources.as_ref().unwrap().hdr_view
-        } else {
-            target_view
-        };
-
-        // Scene-pass attachments: MSAA views with a color resolve when
-        // active, the plain single-sample pair otherwise.
-        let (pass_color_view, pass_resolve_target, pass_depth_view) = if msaa_active {
-            (
-                &self.msaa_color.as_ref().unwrap().1,
-                Some(scene_target_view),
-                &self.msaa_depth.as_ref().unwrap().1,
-            )
-        } else {
-            (scene_target_view, None, depth_view)
-        };
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Render Encoder"),
-        });
-        let scene_scope = gpu_timer.as_mut().map(|t| t.begin(&mut encoder, "Scene"));
-
-        if !self.ocean_grab_this_frame {
-            // Single-pass path (unchanged for scenes without an ocean).
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: pass_color_view,
-                    resolve_target: pass_resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: pass_depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            self.render_main_pass(
-                &mut render_pass,
-                wireframe_only,
-                queue,
-                camera,
-                RenderPhase::All,
-            );
-            drop(render_pass);
-            if msaa_active {
-                self.resolve_depth_into(device, &mut encoder, depth_view);
-            }
-        } else {
-            // ── Grab-pass split: opaque scene → snapshot → ocean + rest ──
-            // Pass A: sky + all opaque geometry (including the legs).
-            {
-                let mut pass_a = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Render Pass A (pre-ocean)"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: pass_color_view,
-                        resolve_target: pass_resolve_target,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(clear_color),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: pass_depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                self.render_main_pass(
-                    &mut pass_a,
-                    wireframe_only,
-                    queue,
-                    camera,
-                    RenderPhase::PreOcean,
-                );
-            }
-
-            // With MSAA, the grab blit below reads the caller's single-sample
-            // depth view — resolve the opaque depth into it first (ADR 0058).
-            if msaa_active {
-                self.resolve_depth_into(device, &mut encoder, depth_view);
-            }
-
-            // Blit: snapshot opaque color + depth into sampleable copies.
-            {
-                let op = self.ocean_pipeline.as_ref().unwrap();
-                let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    layout: &op.blit_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(scene_target_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(depth_view),
-                        },
-                    ],
-                    label: Some("Grab Blit Bind Group"),
-                });
-                let grab_color_view = &self.ocean_grab_color.as_ref().unwrap().1;
-                let grab_depth_view = &self.ocean_grab_depth.as_ref().unwrap().1;
-                let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Ocean Grab Blit"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: grab_color_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: grab_depth_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                blit_pass.set_pipeline(&op.blit_pipeline);
-                blit_pass.set_bind_group(0, &blit_bind_group, &[]);
-                blit_pass.draw(0..3, 0..1);
-            }
-
-            // Pass B: ocean (sampling the snapshots) + transparents/particles.
-            {
-                let mut pass_b = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Render Pass B (ocean + transparents)"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: pass_color_view,
-                        resolve_target: pass_resolve_target,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: pass_depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                self.render_main_pass(
-                    &mut pass_b,
-                    wireframe_only,
-                    queue,
-                    camera,
-                    RenderPhase::PostOcean,
-                );
-            }
-
-            // Final depth resolve so postprocess (SSAO/DoF/fog/volumetric)
-            // sees the complete frame's depth (ADR 0058).
-            if msaa_active {
-                self.resolve_depth_into(device, &mut encoder, depth_view);
-            }
-        }
-
-        if let (Some(timer), Some(scope)) = (gpu_timer.as_mut(), scene_scope) {
-            timer.end(&mut encoder, scope);
-        }
-        queue.submit(std::iter::once(encoder.finish()));
-
-        // Composite: always needed to convert HDR → sRGB surface
-        if has_postprocess {
-            self.render_postprocess(
-                device,
-                queue,
-                depth_view,
-                target_view,
-                camera,
-                gpu_timer.as_mut(),
-            );
-        }
-
-        // The scaled scene's depth, into the surface-sized view the overlays
-        // below and the caller's own (world text, gizmos) test against.
-        if let (Some(_), Some(upscale)) = (&scaled_depth, &self.depth_upscale) {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Depth Upscale Encoder"),
-            });
-            upscale.record(&mut encoder, surface_depth_view);
-            queue.submit(std::iter::once(encoder.finish()));
-        }
-
-        // World lines (ADR 0083) go over the finished image, tested against
-        // the frame's single-sample depth. Without the HDR chain an MSAA depth
-        // is never resolved, so they're skipped there.
-        if !self.world_lines.is_empty() && (has_postprocess || self.sample_count == 1) {
-            let scope = gpu_timer
-                .as_mut()
-                .map(|t| t.begin_submit(device, queue, "World lines"));
-            self.render_world_lines(device, queue, surface_depth_view, target_view, camera);
-            if let (Some(timer), Some(scope)) = (gpu_timer.as_mut(), scope) {
-                timer.end_submit(device, queue, scope);
-            }
-        }
-        self.gpu_timer = gpu_timer;
-    }
-
-    fn render_world_lines(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        depth_view: &wgpu::TextureView,
-        target_view: &wgpu::TextureView,
-        camera: &Camera,
-    ) {
-        if self.postprocess_resources.is_none() {
-            return;
-        }
-        // Drawn into the surface, whatever the scene's render scale
-        let viewport = [self.surface_size.0 as f32, self.surface_size.1 as f32];
-        let format = self.surface_format;
-        let pipeline = self.world_line_pipeline.get_or_insert_with(|| {
-            crate::world_line_pipeline::WorldLinePipeline::new(device, format)
-        });
-        let view = crate::world_line_pipeline::LineView {
-            view_proj: camera.view_projection_matrix(),
-            eye: camera.position_array(),
-            viewport,
-            px_per_point: self.world_line_px_per_point,
-            linear_output: format.is_srgb(),
-        };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("World Line Encoder"),
-        });
-        pipeline.draw(
-            device,
-            queue,
-            &mut encoder,
-            target_view,
-            depth_view,
-            &self.world_lines,
-            &view,
-        );
-        queue.submit(std::iter::once(encoder.finish()));
-    }
-}
-
-/// Point a model material's texture references at the names
-/// [`SceneRenderer::upload_model_textures`] gave them: `<asset>::<texture>`,
-/// and for a data map whose texture is also a colour map, the linear copy.
-fn namespace_textures(
-    material: &mut flint_import::ImportedMaterial,
-    asset: &str,
-    both: &HashSet<String>,
-) {
-    let colour = |tex: &mut Option<String>| {
-        if let Some(t) = tex {
-            *t = format!("{asset}::{t}");
-        }
-    };
-    let data = |tex: &mut Option<String>| {
-        if let Some(t) = tex {
-            let suffix = if both.contains(t.as_str()) { "#linear" } else { "" };
-            *t = format!("{asset}::{t}{suffix}");
-        }
-    };
-    colour(&mut material.base_color_texture);
-    colour(&mut material.emissive_texture);
-    data(&mut material.normal_texture);
-    data(&mut material.metallic_roughness_texture);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::transform_aabb;
-
-    fn translate_scale(t: [f32; 3], s: [f32; 3]) -> [[f32; 4]; 4] {
-        [
-            [s[0], 0.0, 0.0, 0.0],
-            [0.0, s[1], 0.0, 0.0],
-            [0.0, 0.0, s[2], 0.0],
-            [t[0], t[1], t[2], 1.0],
-        ]
-    }
-
-    #[test]
-    fn aabb_follows_translation_and_scale() {
-        let m = translate_scale([10.0, 0.0, -5.0], [2.0, 1.0, -3.0]);
-        let (min, max) = transform_aabb(&m, [-1.0, 0.0, 0.0], [1.0, 1.0, 2.0]);
-        assert_eq!(min, [8.0, 0.0, -11.0]);
-        assert_eq!(max, [12.0, 1.0, -5.0]);
-    }
-
-    #[test]
-    fn aabb_encloses_a_rotated_box() {
-        // 45 degrees about Y: a unit box's corners reach sqrt(2) on X and Z.
-        let (s, c) = std::f32::consts::FRAC_PI_4.sin_cos();
-        let m = [
-            [c, 0.0, -s, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [s, 0.0, c, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        let (min, max) = transform_aabb(&m, [-1.0; 3], [1.0; 3]);
-        let r = 2.0_f32.sqrt();
-        for (got, want) in min.iter().zip([-r, -1.0, -r]) {
-            assert!((got - want).abs() < 1e-5, "{min:?}");
-        }
-        for (got, want) in max.iter().zip([r, 1.0, r]) {
-            assert!((got - want).abs() < 1e-5, "{max:?}");
-        }
-    }
-}
-
-/// The grass draw's indirect arguments (ADR 0092): the compute pass writes
-/// the instance count, and the draws read the buffer as `INDIRECT`.
-fn create_grass_draw_args_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Grass Draw Args"),
-        contents: bytemuck::bytes_of(&GrassDrawArgs::RESET),
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::INDIRECT
-            | wgpu::BufferUsages::COPY_SRC
-            | wgpu::BufferUsages::COPY_DST,
-    })
-}
-
-/// Upload one grass ground texture (heightmap, splat map or mask) and
-/// return it with its view. `bytes_per_texel` is 4 for R32Float and
-/// Rgba8Unorm, 1 for R8Unorm.
-#[allow(clippy::too_many_arguments)]
-fn upload_grass_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    format: wgpu::TextureFormat,
-    data: &[u8],
-    bytes_per_texel: u32,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::ImageCopyTexture {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width * bytes_per_texel),
-            rows_per_image: Some(height),
-        },
-        size,
-    );
-    let view = texture.create_view(&Default::default());
-    (texture, view)
-}
+mod tests;

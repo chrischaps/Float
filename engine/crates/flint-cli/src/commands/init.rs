@@ -1,240 +1,1089 @@
-//! Project initialization command
+//! `flint init`: start a game project (#707).
+//!
+//! The project is the game-repo pattern, written from the files under
+//! `crates/flint-cli/templates/`, which are compiled into the binary:
+//! a `flint.toml` manifest (ADR 0114) naming the schemas, the start scene
+//! and the input config; a lit scene with a `[camera]`; a script-drawn HUD;
+//! an input layer; packing rules; an empty game `schemas/` (the engine's
+//! are named, never copied); and an agent guide that names only what the
+//! project and this binary hold (`tests/init_cli.rs` checks that it does).
+//!
+//! `--engine` says where the engine's schemas come from:
+//!
+//! - `path` (the default): the Flint checkout this binary was built from, or
+//!   `--engine-path`, named by absolute path. The printed commands work at
+//!   once, with no git and no network.
+//! - `subtree`: `engine/schemas`, the pattern the games use. This command
+//!   runs no git, so it prints the `git subtree add` to run, and says that
+//!   nothing loads until it has been.
+//! - `none`: only the game's own `schemas/`. Scenes validate and render
+//!   (a component is a table with or without a schema), but an engine
+//!   archetype resolves to nothing, so the output doesn't offer `play`.
+//!
+//! `--package <name>` (#1562) adds a package of the game's own to an
+//! existing project instead: `packages/<name>/` with its manifest
+//! (`tier = "game"`), a component's schema and a crate whose player part
+//! turns each entity with the component and declares a script module, and
+//! whose command lists them. It adds the `[packages]` line when flint.toml
+//! has the table. `flint build` then builds it into the game's binaries.
+//!
+//! Nothing is ever deleted or overwritten: a directory with files in it is
+//! refused unless `--force`, and with `--force` a file already there is kept.
 
-use anyhow::Result;
+use crate::output::say;
+use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub fn run(name: &str) -> Result<()> {
-    let project_dir = Path::new(name);
+#[derive(clap::Args)]
+pub struct InitArgs {
+    /// The directory to create. Its last part is the project's name. With
+    /// `--package`, the project to add the package to (default `.`)
+    #[arg(required_unless_present = "package")]
+    pub name: Option<String>,
 
-    if project_dir.exists() {
-        anyhow::bail!("Directory '{}' already exists", name);
+    /// Add a package of the game's own to the project instead:
+    /// `packages/<NAME>/` with a manifest, a component, a script module, a
+    /// command and the crate that holds them, which `flint build` builds in
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["template", "engine", "engine_path"])]
+    pub package: Option<String>,
+
+    /// What the first scene is: `walk` (a first-person player in a lit
+    /// 3D scene), `blank` (a lit ground, one box, no player) or `2d`
+    /// (sprites under an orthographic camera, one of them steered)
+    #[arg(long, value_enum, default_value_t = Template::Walk)]
+    pub template: Template,
+
+    /// Where the engine's schemas come from: `path` (a Flint checkout on
+    /// this machine, named by path; works at once), `subtree` (`engine/`
+    /// inside the game; prints the `git subtree add` to run first) or
+    /// `none` (no engine named)
+    #[arg(long, value_enum, default_value_t = EngineMode::Path)]
+    pub engine: EngineMode,
+
+    /// With `--engine path`: the Flint checkout to name. Without it, the
+    /// one this binary was built from
+    #[arg(long, value_name = "DIR")]
+    pub engine_path: Option<PathBuf>,
+
+    /// Write into a directory that already holds files. A file already
+    /// there is kept as it is; nothing is overwritten or deleted
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Template {
+    Walk,
+    Blank,
+    #[value(name = "2d")]
+    TwoD,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum EngineMode {
+    Subtree,
+    Path,
+    None,
+}
+
+/// A template file: where it goes in the project, and its text.
+type File = (&'static str, &'static str);
+
+macro_rules! template {
+    ($path:literal) => {
+        include_str!(concat!("../../templates/", $path))
+    };
+}
+
+/// In every project, whatever the template.
+const SHARED: &[File] = &[
+    ("flint.toml", template!("shared/flint.toml")),
+    ("CLAUDE.md", template!("shared/guide.md")),
+    ("AGENTS.md", template!("shared/agents.md")),
+    ("bundle.toml", template!("shared/bundle.toml")),
+    ("config/input.toml", template!("shared/config/input.toml")),
+    ("ui/pause.ui.toml", template!("shared/ui/pause.ui.toml")),
+    (
+        "ui/pause.style.toml",
+        template!("shared/ui/pause.style.toml"),
+    ),
+    (".gitignore", template!("shared/gitignore")),
+    // Folders git would not keep empty. The game's schemas start empty:
+    // the engine's are named by flint.toml, not copied.
+    ("schemas/components/.gitkeep", ""),
+    ("schemas/archetypes/.gitkeep", ""),
+    ("renders/.gitignore", "*\n!.gitignore\n"),
+];
+
+/// The engine's menu helpers (#731), which every template's HUD imports
+/// (`import "menu"`). The search finds `scripts/lib/` in the project, then
+/// in `engine/`, never in a checkout named by path, so a project with no
+/// `engine/` carries this copy of the engine's own file (#1228). With
+/// `--engine subtree` the engine's is found and nothing is copied.
+const MENU_LIB: File = (
+    "scripts/lib/menu.rhai",
+    concat!(
+        "// A copy of the engine's scripts/lib/menu.rhai, written by `flint init`.\n",
+        "// Once the engine is a subtree at engine/, delete it: the same import\n",
+        "// then finds the engine's own, which follows engine updates.\n",
+        "//\n",
+        include_str!("../../../../scripts/lib/menu.rhai")
+    ),
+);
+
+impl Template {
+    fn name(self) -> &'static str {
+        match self {
+            Template::Walk => "walk",
+            Template::Blank => "blank",
+            Template::TwoD => "2d",
+        }
     }
 
-    // Create directory structure
-    fs::create_dir_all(project_dir.join("schemas/components"))?;
-    fs::create_dir_all(project_dir.join("schemas/archetypes"))?;
-    fs::create_dir_all(project_dir.join("schemas/constraints"))?;
-    fs::create_dir_all(project_dir.join("levels"))?;
-    fs::create_dir_all(project_dir.join("assets/meshes"))?;
-    fs::create_dir_all(project_dir.join("assets/textures"))?;
-    fs::create_dir_all(project_dir.join("assets/materials"))?;
+    fn files(self) -> &'static [File] {
+        match self {
+            Template::Walk => &[
+                (
+                    "scenes/main.scene.toml",
+                    template!("walk/scenes/main.scene.toml"),
+                ),
+                ("scripts/hud.rhai", template!("walk/scripts/hud.rhai")),
+            ],
+            Template::Blank => &[
+                (
+                    "scenes/main.scene.toml",
+                    template!("blank/scenes/main.scene.toml"),
+                ),
+                ("scripts/hud.rhai", template!("blank/scripts/hud.rhai")),
+            ],
+            Template::TwoD => &[
+                (
+                    "scenes/main.scene.toml",
+                    template!("2d/scenes/main.scene.toml"),
+                ),
+                ("scripts/hud.rhai", template!("2d/scripts/hud.rhai")),
+                ("scripts/player.rhai", template!("2d/scripts/player.rhai")),
+            ],
+        }
+    }
 
-    // Create default component schemas
-    fs::write(
-        project_dir.join("schemas/components/transform.toml"),
-        r#"[component.transform]
-description = "Spatial transform for positioning entities"
+    /// One sentence for the agent guide's opening.
+    fn blurb(self) -> &'static str {
+        match self {
+            Template::Walk => {
+                "The first scene is a ring of standing stones round a lit plinth, with a first-person player who starts outside the ring, facing it."
+            }
+            Template::Blank => {
+                "The first scene is a lit ground and one box, with a camera and no player: a clean start."
+            }
+            Template::TwoD => {
+                "The first scene is 2D: flat sprites under an orthographic camera, one of them steered with WASD."
+            }
+        }
+    }
 
-[component.transform.fields]
-position = { type = "vec3", default = [0, 0, 0] }
-rotation = { type = "vec3", default = [0, 0, 0], description = "Euler angles in degrees" }
-scale = { type = "vec3", default = [1, 1, 1] }
-"#,
-    )?;
+    /// The lines under flint.toml's `[packages]` (ADR 0138 decision 7,
+    /// #1624). A 2D game leaves out the standard packages a flat game has
+    /// no use for, each line saying what it takes; it keeps sound, procgen,
+    /// the F3 panels, animation and flipbooks, and lists `sprite`, which
+    /// draws its scene (#1665). The others write none: every standard
+    /// package is in.
+    fn packages(self) -> &'static str {
+        match self {
+            Template::TwoD => concat!(
+                "physics = false        # bodies, colliders, joints, raycasts, 2D velocity, nav: delete to get physics back\n",
+                "first-person = false   # the walker and its eye (needs physics): delete with physics' line\n",
+                "rig = false            # skeletons, node clips, IK: delete for a skinned model\n",
+                "particles = false      # emitters and effects: delete to get particles back\n",
+                "terrain = false        # heightmap ground: delete to get terrain back\n",
+                "grass = false          # compute grass on a ground: delete to get grass back\n",
+                "panels = false         # comic panels, the frame as a page of views: delete to get panels back\n",
+                "ocean = false          # the sea, lakes and rivers: delete to get water back\n",
+                "invert = false         # the invert style, a picture's negative: delete to get it back\n",
+                "palette-style = false  # the palette style, the frame in a palette's colours: delete to get it back\n",
+                "contour = false        # the contour style, ink lines round the scene's shapes: delete to get it back\n",
+                "kuwahara = false       # the Kuwahara style and its ink_wash look, the frame in brush pools: delete to get it back\n",
+                "display-bloom = false  # the display bloom style, a glow across glyph cells: delete to get it back\n",
+                "reality = false        # the reality styles (matrix, blood, drunk, tron, underwater): delete to get them back\n",
+                "watercolor = false     # the watercolor style, its watercolor_style component and its look: delete to get them back\n",
+                "pencil = false         # the pencil style, its pencil_style component and its five looks: delete to get them back\n",
+                "ascii = false          # the ASCII style, its ascii_style component, its edges debug view and its two looks: delete to get them back\n",
+                "sprite = \"*\"         # sprites, their 2D text and fills: the scene draws with it\n",
+            ),
+            _ => "",
+        }
+    }
 
-    fs::write(
-        project_dir.join("schemas/components/bounds.toml"),
-        r#"[component.bounds]
-description = "Axis-aligned bounding box"
+    /// What the guide's file table adds about `scripts/`.
+    fn scripts_note(self) -> &'static str {
+        match self {
+            Template::TwoD => "`scripts/player.rhai` steers the player sprite.",
+            _ => "",
+        }
+    }
 
-[component.bounds.fields]
-min = { type = "vec3", default = [0, 0, 0] }
-max = { type = "vec3", default = [1, 1, 1] }
-"#,
-    )?;
+    /// The web page's controls line.
+    fn controls(self) -> &'static str {
+        match self {
+            Template::Walk => {
+                "WASD to walk, mouse to look, Space to jump, H for help, Esc to pause"
+            }
+            Template::Blank => "H for help, Esc to pause",
+            Template::TwoD => "WASD to move, H for help, Esc to pause",
+        }
+    }
 
-    fs::write(
-        project_dir.join("schemas/components/door.toml"),
-        r#"[component.door]
-description = "A door that can connect spaces"
+    /// What the scene shows, for the printed summary.
+    fn scene_line(self) -> &'static str {
+        match self {
+            Template::Walk => "a lit ring of stones, a [camera], and a player facing it",
+            Template::Blank => "a lit ground, one box and a [camera]",
+            Template::TwoD => "sprites under an orthographic [camera], one steered with WASD",
+        }
+    }
+}
 
-[component.door.fields]
-style = { type = "enum", values = ["hinged", "sliding", "rotating"], default = "hinged" }
-locked = { type = "bool", default = false }
-open_angle = { type = "f32", default = 90.0, min = 0.0, max = 180.0 }
-"#,
-    )?;
+/// A path as a manifest and a shell both take it: forward slashes.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
-    // Create default archetype schemas
-    fs::write(
-        project_dir.join("schemas/archetypes/room.toml"),
-        r#"[archetype.room]
-description = "A room or enclosed space"
-components = ["transform", "bounds"]
+/// The Flint tree this binary was built from, as `flint bundle` finds it.
+fn built_from() -> PathBuf {
+    let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
+    cli.parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cli.join("../.."))
+}
 
-[archetype.room.defaults.bounds]
-min = [0, 0, 0]
-max = [10, 4, 10]
-"#,
-    )?;
-
-    fs::write(
-        project_dir.join("schemas/archetypes/door.toml"),
-        r#"[archetype.door]
-description = "A door entity"
-components = ["transform", "door"]
-
-[archetype.door.defaults.door]
-style = "hinged"
-locked = false
-"#,
-    )?;
-
-    fs::write(
-        project_dir.join("schemas/archetypes/furniture.toml"),
-        r#"[archetype.furniture]
-description = "A piece of furniture"
-components = ["transform", "bounds"]
-
-[archetype.furniture.defaults.bounds]
-min = [0, 0, 0]
-max = [1, 1, 1]
-"#,
-    )?;
-
-    fs::write(
-        project_dir.join("schemas/archetypes/character.toml"),
-        r#"[archetype.character]
-description = "A character entity (player or NPC)"
-components = ["transform"]
-"#,
-    )?;
-
-    // Create a sample constraint
-    fs::write(
-        project_dir.join("schemas/constraints/basics.toml"),
-        r#"# Basic scene constraints
-# These rules are checked by `flint validate`
-
-[[constraint]]
-name = "doors_have_transform"
-description = "Every door must have a transform component"
-query = "entities where archetype == 'door'"
-severity = "error"
-message = "Door '{name}' is missing a transform component"
-
-[constraint.kind]
-type = "required_component"
-archetype = "door"
-component = "transform"
-
-[[constraint]]
-name = "rooms_have_bounds"
-description = "Every room must have a bounds component"
-query = "entities where archetype == 'room'"
-severity = "error"
-message = "Room '{name}' is missing a bounds component"
-
-[constraint.kind]
-type = "required_component"
-archetype = "room"
-component = "bounds"
-"#,
-    )?;
-
-    // Create an example scene
-    fs::write(
-        project_dir.join("levels/demo.scene.toml"),
-        r#"[scene]
-name = "Demo Scene"
-version = "1.0"
-description = "A simple demo scene"
-
-[entities.main_room]
-archetype = "room"
-
-[entities.main_room.transform]
-position = [0, 0, 0]
-
-[entities.main_room.bounds]
-min = [0, 0, 0]
-max = [10, 4, 8]
-
-[entities.front_door]
-archetype = "door"
-parent = "main_room"
-
-[entities.front_door.transform]
-position = [5, 0, 0]
-
-[entities.front_door.door]
-style = "hinged"
-locked = false
-"#,
-    )?;
-
-    // Create CLAUDE.md for AI agent discoverability
-    fs::write(
-        project_dir.join("CLAUDE.md"),
-        format!(
-            r#"# {name}
-
-A game built with the [Flint engine](https://github.com/chrischaps/Flint).
-
-## Build & Run
-
-```bash
-# Build the engine (from engine/ subtree)
-cd engine && cargo build --release && cd ..
-
-# Play the game
-engine/target/release/flint play levels/demo.scene.toml --schemas engine/schemas --schemas schemas
-
-# Validate visual changes by rendering to a PNG (no window required)
-engine/target/release/flint render levels/demo.scene.toml --output render_test.png \
-  --schemas engine/schemas --schemas schemas --width 1280 --height 720 --no-grid
-```
-
-## Development Workflow
-
-Use the **edit → render → play** loop:
-
-1. Edit scene files (`levels/*.scene.toml`), scripts (`scripts/*.rhai`), or models (`models/*.glb, *.gltf`)
-2. **Render a snapshot** with `flint render` to validate visual changes — fast, headless, no window needed
-3. **Play** with `flint play` to test interactively with physics, scripting, and input
-
-## Project Structure
-
-- `levels/` — Scene files (TOML)
-- `schemas/` — Game-specific component and archetype schemas
-- `scripts/` — Rhai game scripts
-- `models/` — 3D models (GLB format)
-- `assets/` — Textures, materials, audio
-- `engine/` — Flint engine (git subtree)
-"#,
-            name = name
+/// The engine checkout `--engine path` names, checked to be one.
+fn engine_checkout(given: Option<&Path>) -> Result<PathBuf> {
+    let (dir, whose) = match given {
+        Some(dir) => (
+            std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()),
+            "--engine-path",
         ),
-    )?;
+        None => (built_from(), "the checkout this flint was built from"),
+    };
+    if !dir.join("schemas/components/transform.toml").is_file() {
+        bail!(
+            "no Flint checkout at {} ({whose}): it has no schemas/components/transform.toml.\n\
+             Name one with --engine-path <dir>, or use --engine subtree to carry the engine \
+             inside the game.",
+            slashed(&dir)
+        );
+    }
+    Ok(dir)
+}
 
-    println!("Created Flint project: {}", name);
-    println!();
-    println!("Project structure:");
-    println!("  {}/", name);
-    println!("  ├── CLAUDE.md");
-    println!("  ├── schemas/");
-    println!("  │   ├── components/");
-    println!("  │   │   ├── transform.toml");
-    println!("  │   │   ├── bounds.toml");
-    println!("  │   │   └── door.toml");
-    println!("  │   ├── archetypes/");
-    println!("  │   │   ├── room.toml");
-    println!("  │   │   ├── door.toml");
-    println!("  │   │   ├── furniture.toml");
-    println!("  │   │   └── character.toml");
-    println!("  │   └── constraints/");
-    println!("  │       └── basics.toml");
-    println!("  ├── assets/");
-    println!("  │   ├── meshes/");
-    println!("  │   ├── textures/");
-    println!("  │   └── materials/");
-    println!("  └── levels/");
-    println!("      └── demo.scene.toml");
-    println!();
-    println!("Next steps:");
-    println!("  cd {}", name);
-    println!("  flint render levels/demo.scene.toml --output test.png --schemas schemas");
-    println!("  flint serve --watch levels/demo.scene.toml --schemas schemas");
+/// The project's name from the directory asked for, and an id made of it.
+fn names(dir: &Path) -> Result<(String, String)> {
+    let named = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| {
+            // `.` or a path ending in `..`: the directory's real name
+            let full = std::path::absolute(dir).ok()?;
+            let full = fs::canonicalize(&full).unwrap_or(full);
+            full.file_name().map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if named.is_empty() {
+        bail!("{}: not a name for a project directory", dir.display());
+    }
+    // The name is written into TOML strings, a script string and Markdown
+    if let Some(bad) = named
+        .chars()
+        .find(|c| !(c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')))
+    {
+        bail!(
+            "project name `{named}`: `{bad}` can't be part of one (letters, digits, spaces, `-`, `_` and `.` can)"
+        );
+    }
+    let mut id = String::new();
+    for c in named.chars() {
+        if c.is_ascii_alphanumeric() {
+            id.push(c.to_ascii_lowercase());
+        } else if !id.ends_with('_') && !id.is_empty() {
+            id.push('_');
+        }
+    }
+    let id = id.trim_end_matches('_').to_string();
+    Ok((named, if id.is_empty() { "game".into() } else { id }))
+}
 
+/// Whether `dir` holds anything.
+fn has_files(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// `text` with each `{{key}}` replaced. Values are filled in the order
+/// given, so a value may itself hold a later key.
+fn fill(text: &str, values: &[(&str, &str)]) -> String {
+    let mut out = text.to_string();
+    for (key, value) in values {
+        out = out.replace(&format!("{{{{{key}}}}}"), value);
+    }
+    out
+}
+
+impl InitArgs {
+    /// The project's directory, as given.
+    fn dir(&self) -> &str {
+        self.name.as_deref().unwrap_or(".")
+    }
+}
+
+pub fn run(args: InitArgs) -> Result<()> {
+    if let Some(package) = &args.package {
+        return add_package(Path::new(args.dir()), package, args.force);
+    }
+    let dir = Path::new(args.dir());
+    if args.engine_path.is_some() && args.engine != EngineMode::Path {
+        bail!("--engine-path goes with --engine path");
+    }
+    if dir.is_file() {
+        bail!("{} is a file", dir.display());
+    }
+    if has_files(dir) && !args.force {
+        bail!(
+            "{} already holds files. Name a new directory, or pass --force to write \
+             the project into it (a file already there is kept, never overwritten).",
+            dir.display()
+        );
+    }
+    let (name, id) = names(dir)?;
+
+    // Where the engine's schemas are, as flint.toml names them
+    let engine_dir = match args.engine {
+        EngineMode::Path => Some(slashed(&engine_checkout(args.engine_path.as_deref())?)),
+        EngineMode::Subtree => Some("engine".to_string()),
+        EngineMode::None => None,
+    };
+    let schemas = match &engine_dir {
+        Some(engine) => format!("[\"{engine}/schemas\", \"schemas\"]"),
+        None => "[\"schemas\"]".to_string(),
+    };
+    // A bundle holds the engine's schemas at engine/schemas wherever they
+    // came from, so a path outside the game is mounted there
+    let bundle_engine = match (args.engine, &engine_dir) {
+        (EngineMode::Path, Some(engine)) => format!(
+            "\n# The engine's schemas live outside this project (flint.toml names them by\n\
+             # path), so they are packed from there to engine/schemas in the bundle.\n\
+             schemas = [\"engine/schemas\", \"schemas\"]\n\n\
+             [mount]\n\"engine/schemas\" = \"{engine}/schemas\"\n"
+        ),
+        _ => String::new(),
+    };
+    let (engine_section, schemas_section, script_docs) = match args.engine {
+        EngineMode::Path => (
+            template!("shared/engine-path.md"),
+            template!("shared/schemas-engine.md"),
+            template!("shared/scripts-engine.md"),
+        ),
+        EngineMode::Subtree => (
+            template!("shared/engine-subtree.md"),
+            template!("shared/schemas-engine.md"),
+            template!("shared/scripts-engine.md"),
+        ),
+        EngineMode::None => (
+            template!("shared/engine-none.md"),
+            template!("shared/schemas-none.md"),
+            template!("shared/scripts-none.md"),
+        ),
+    };
+    let template = args.template;
+    // Where `import "menu"` finds the menu helpers
+    let menu_lib = match args.engine {
+        EngineMode::Subtree => "engine/scripts/lib/menu.rhai",
+        _ => MENU_LIB.0,
+    };
+    let values: &[(&str, &str)] = &[
+        // Sections first: they hold the keys below
+        ("engine_section", engine_section.trim_end()),
+        ("schemas_section", schemas_section.trim_end()),
+        ("script_docs", script_docs.trim_end()),
+        ("bundle_engine", &bundle_engine),
+        ("template_blurb", template.blurb()),
+        ("scripts_note", template.scripts_note()),
+        ("controls", template.controls()),
+        ("menu_lib", menu_lib),
+        ("template", template.name()),
+        ("packages", template.packages()),
+        ("engine", engine_dir.as_deref().unwrap_or("")),
+        ("schemas", &schemas),
+        ("name", &name),
+        ("id", &id),
+    ];
+
+    let mut written = Vec::new();
+    let mut kept = Vec::new();
+    let menu_copy: &[File] = match args.engine {
+        EngineMode::Subtree => &[],
+        _ => &[MENU_LIB],
+    };
+    for (path, text) in SHARED.iter().chain(template.files()).chain(menu_copy) {
+        let to = dir.join(path);
+        if to.exists() {
+            kept.push(*path);
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        fs::write(&to, fill(text, values)).with_context(|| format!("writing {}", to.display()))?;
+        written.push(*path);
+    }
+
+    report(&args, &name, engine_dir.as_deref(), &written, &kept);
     Ok(())
+}
+
+/// What a file is, for the printed list.
+fn describes(path: &str, template: Template) -> String {
+    match path {
+        "flint.toml" => "the manifest: id, schemas, start scene, input, packages".into(),
+        "CLAUDE.md" => "the guide to this project, for you and for agents".into(),
+        "AGENTS.md" => "points other agents at CLAUDE.md".into(),
+        "bundle.toml" => "packing rules for the web build".into(),
+        "config/input.toml" => "the game's input actions".into(),
+        ".gitignore" => "what the engine writes while you work".into(),
+        "schemas/components/.gitkeep" | "schemas/archetypes/.gitkeep" => {
+            "the game's own schemas: empty, the engine's are not copied".into()
+        }
+        "renders/.gitignore" => "where renders go".into(),
+        "scenes/main.scene.toml" => template.scene_line().into(),
+        "scripts/hud.rhai" => "the HUD, drawn by the scene's hud_controller".into(),
+        "scripts/player.rhai" => "steers the player sprite".into(),
+        "scripts/lib/menu.rhai" => "the engine's menu helpers, copied".into(),
+        "ui/pause.ui.toml" => "the pause menu (Esc or Start), a UI document".into(),
+        "ui/pause.style.toml" => "the pause menu's look".into(),
+        _ => String::new(),
+    }
+}
+
+fn report(args: &InitArgs, name: &str, engine: Option<&str>, written: &[&str], kept: &[&str]) {
+    let template = args.template;
+    say!(
+        "Created Flint project `{name}` ({} template) in {}",
+        template.name(),
+        slashed(Path::new(args.dir()))
+    );
+    say!();
+    let mut paths: Vec<&str> = written.to_vec();
+    paths.sort_by_key(|p| (p.matches('/').count() > 0, *p));
+    for path in paths {
+        // A folder kept by a placeholder file is listed as the folder
+        let shown = match path.rsplit_once('/') {
+            Some((folder, ".gitkeep" | ".gitignore")) => format!("{folder}/"),
+            _ => path.to_string(),
+        };
+        say!("  {shown:<26} {}", describes(path, template));
+    }
+    for path in kept {
+        say!("  {path:<26} kept: it was already there");
+    }
+    say!();
+
+    let scene = "scenes/main.scene.toml";
+    match (args.engine, engine) {
+        (EngineMode::Path, Some(engine)) => {
+            say!("Engine: {engine}");
+            say!("  flint.toml names its schemas by that path, so the commands below work");
+            say!("  now, on this machine. CLAUDE.md says how to carry the engine inside the");
+            say!("  game instead (a git subtree at engine/), as Flint's games do.");
+        }
+        (EngineMode::Subtree, _) => {
+            say!("Engine: engine/ (a git subtree; not added yet)");
+            say!("  flint.toml names engine/schemas. flint init runs no git, so until the");
+            say!("  subtree is added every flint command here stops with `schema directory");
+            say!("  not found`.");
+        }
+        _ => {
+            say!("Engine: none named");
+            say!("  flint.toml lists only the game's own, empty schemas/. The scene validates");
+            say!("  and renders, but an engine archetype resolves to nothing and `flint schema`");
+            say!("  finds no engine component. CLAUDE.md says how to name an engine.");
+        }
+    }
+    say!();
+    let mut next = Vec::new();
+    if Path::new(args.dir()) != Path::new(".") {
+        let dir = slashed(Path::new(args.dir()));
+        if dir.contains(' ') {
+            next.push(format!("cd \"{dir}\""));
+        } else {
+            next.push(format!("cd {dir}"));
+        }
+    }
+    if args.engine == EngineMode::Subtree {
+        next.push("git init".to_string());
+        next.push("git add .".to_string());
+        next.push(format!("git commit -m \"Start {name}\""));
+        next.push(
+            "git remote add flint-engine https://github.com/chrischaps/Flint.git".to_string(),
+        );
+        next.push("git subtree add --prefix=engine flint-engine main --squash".to_string());
+    }
+    next.push("flint check".to_string());
+    next.push(format!("flint render {scene} --output renders/main.png"));
+    if args.engine != EngineMode::None {
+        next.push("flint play".to_string());
+    }
+    say!("Next steps:");
+    for line in &next {
+        say!("  {line}");
+    }
+    say!();
+    say!("CLAUDE.md in the project is the map: the loop, where each file lives, how to");
+    say!("find components and script functions, and what trips people up.");
+    crate::output::when_json(|| {
+        serde_json::json!({
+            "name": name,
+            "dir": slashed(Path::new(args.dir())),
+            "template": template.name(),
+            "engine": {
+                "mode": match args.engine {
+                    EngineMode::Path => "path",
+                    EngineMode::Subtree => "subtree",
+                    EngineMode::None => "none",
+                },
+                "path": engine,
+            },
+            "written": written,
+            "kept": kept,
+            "next_steps": next,
+            "guide": "CLAUDE.md",
+        })
+    });
+}
+
+/// A game package's files (#1562): where each goes under `packages/<name>/`
+/// (`{snake}` and `{crate}` filled in), and its text.
+const PACKAGE: &[File] = &[
+    ("package.toml", template!("package/package.toml")),
+    (
+        "schemas/components/{snake}_spin.toml",
+        template!("package/component.toml"),
+    ),
+    (
+        "crates/{crate}/Cargo.toml",
+        template!("package/Cargo.toml.in"),
+    ),
+    ("crates/{crate}/src/lib.rs", template!("package/lib.rs.in")),
+    (
+        "crates/{crate}/src/player.rs",
+        template!("package/player.rs.in"),
+    ),
+    ("crates/{crate}/src/cli.rs", template!("package/cli.rs.in")),
+];
+
+/// `flint init --package <name>`: the package's folder in the project at
+/// `dir`, and its line under an existing `[packages]`.
+fn add_package(dir: &Path, package: &str, force: bool) -> Result<()> {
+    if !flint_core::package::is_name(package) {
+        bail!(
+            "`{package}` is no package name: a lowercase letter, then lowercase letters, \
+             digits and `-`"
+        );
+    }
+    let manifest = dir.join(flint_core::project::MANIFEST_FILE);
+    if !manifest.is_file() {
+        bail!(
+            "{}: no flint.toml there. `flint init --package` adds a package to a project; \
+             `flint init <name>` makes one",
+            slashed(dir)
+        );
+    }
+    let project = flint_core::project::Project::at(dir)?;
+    if flint_core::project::is_engine_checkout(&project.root) {
+        bail!(
+            "{}: an engine checkout, whose packages are the engine's",
+            slashed(dir)
+        );
+    }
+    let (engine, _) = super::build::find_engine(&project, None)?;
+    let root = super::build::normal(&project.root);
+    // The engine's crates, from the package's crate: by a path inside the
+    // project (a subtree) when it is one, else by the engine's own
+    let engine_crates = match engine.strip_prefix(&root) {
+        Ok(inside) => format!("../../../../{}/crates", slashed(inside)),
+        Err(_) => format!("{}/crates", slashed(&engine)),
+    };
+    let snake = package.replace('-', "_");
+    let krate = format!("{package}-package");
+    let folder = dir.join(flint_core::package::PACKAGES_DIR).join(package);
+    // As typed from the project: `packages/toy`, not `./packages/toy`
+    let shown = slashed(&folder).trim_start_matches("./").to_string();
+    if has_files(&folder) && !force {
+        bail!(
+            "{} already holds files. Pick another name, or pass --force (a file already \
+             there is kept, never overwritten).",
+            shown
+        );
+    }
+    let values: &[(&str, &str)] = &[
+        ("engine_crates", &engine_crates),
+        ("package", package),
+        ("snake", &snake),
+        ("crate", &krate),
+    ];
+    let (mut written, mut kept) = (Vec::new(), Vec::new());
+    for (path, text) in PACKAGE {
+        let path = format!(
+            "packages/{package}/{}",
+            path.replace("{snake}", &snake).replace("{crate}", &krate)
+        );
+        let to = dir.join(&path);
+        if to.exists() {
+            kept.push(path);
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        fs::write(&to, fill(text, values)).with_context(|| format!("writing {}", to.display()))?;
+        written.push(path);
+    }
+    let listed = list_package(&manifest, package)?;
+    let game_binary = depend_on_package(dir, package, &krate)?;
+
+    say!(
+        "Added the `{package}` package, the game's own, in {}:",
+        shown
+    );
+    for path in &written {
+        say!("  {path}");
+    }
+    for path in &kept {
+        say!("  {path}  (kept: it was already there)");
+    }
+    say!();
+    say!(
+        "{}",
+        match listed {
+            Some(true) => format!("flint.toml: added `{package} = \"*\"` under [packages]."),
+            Some(false) => "flint.toml: [packages] lists it already.".to_string(),
+            None => "flint.toml has no [packages] table, so every package is in, this one too."
+                .to_string(),
+        }
+    );
+    say!();
+    say!("A scene uses it with:");
+    say!("  [entities.<name>.{snake}_spin]");
+    say!("  speed = 90.0");
+    say!();
+    say!("`flint build` builds it into the game's flint-player and flint (the launcher");
+    say!(
+        "crate it writes is in {}),",
+        slashed(&engine.join("launch"))
+    );
+    say!(
+        "and that flint has `flint {package} spins <scene>`. Delete {} and its",
+        shown
+    );
+    say!("[packages] line to take it out again.");
+    if let Some(added) = &game_binary {
+        say!();
+        say!(
+            "Cargo.toml: {} `{krate}` under the game binary `{}`'s [dependencies]. Its `main`",
+            if added.added { "added" } else { "already has" },
+            added.game
+        );
+        say!("hands the kernel the package first, as the launcher's does:");
+        say!("  flint_player::packages::launch_with(&[&{snake}_package::player::PACKAGE]);");
+    }
+    crate::output::when_json(|| {
+        serde_json::json!({
+            "package": package,
+            "dir": shown,
+            "crate": krate,
+            "component": format!("{snake}_spin"),
+            "script_module": snake,
+            "command": format!("{package} spins"),
+            "written": written,
+            "kept": kept,
+            "listed": listed,
+            "game_binary": game_binary.as_ref().map(|g| serde_json::json!({
+                "package": g.game,
+                "dependency_added": g.added,
+                "launch": format!(
+                    "flint_player::packages::launch_with(&[&{snake}_package::player::PACKAGE]);"
+                ),
+            })),
+        })
+    });
+    Ok(())
+}
+
+/// The game's own binary at the project root that `flint init --package`
+/// gave the package's crate to (#1607).
+struct GameBinary {
+    /// Its `[package] name`.
+    game: String,
+    /// Whether the dependency was added (else it was there).
+    added: bool,
+}
+
+/// When the project root's Cargo.toml is a crate on flint-player or
+/// flint-cli (a game's own binary, #1532), add the package's crate to its
+/// `[dependencies]`, keeping every other line: `flint build` holds the
+/// binary to the packages flint.toml lists (#1607). `None` with no such
+/// crate (a workspace's member elsewhere is the game's to edit).
+fn depend_on_package(dir: &Path, package: &str, krate: &str) -> Result<Option<GameBinary>> {
+    let file = dir.join("Cargo.toml");
+    let Ok(text) = fs::read_to_string(&file) else {
+        return Ok(None);
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("reading {}", file.display()))?;
+    let Some(game) = doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let Some(deps) = doc
+        .get_mut("dependencies")
+        .and_then(|d| d.as_table_like_mut())
+    else {
+        return Ok(None);
+    };
+    let names = |launcher: &str| {
+        deps.iter().any(|(key, dep)| {
+            key == launcher || dep.get("package").and_then(|p| p.as_str()) == Some(launcher)
+        })
+    };
+    let (player, cli) = (names("flint-player"), names("flint-cli"));
+    if !player && !cli {
+        return Ok(None);
+    }
+    if deps.contains_key(krate) {
+        return Ok(Some(GameBinary { game, added: false }));
+    }
+    let mut entry = toml_edit::InlineTable::new();
+    entry.insert("path", format!("packages/{package}/crates/{krate}").into());
+    let parts: toml_edit::Array = [player.then_some("player"), cli.then_some("cli")]
+        .into_iter()
+        .flatten()
+        .collect();
+    entry.insert("features", parts.into());
+    deps.insert(krate, toml_edit::value(entry));
+    fs::write(&file, doc.to_string()).with_context(|| format!("writing {}", file.display()))?;
+    Ok(Some(GameBinary { game, added: true }))
+}
+
+/// Add `package = "*"` under flint.toml's `[packages]`, keeping every
+/// other line: `Some(true)` when added, `Some(false)` when it was there,
+/// `None` with no table (which would change what an empty one builds).
+fn list_package(manifest: &Path, package: &str) -> Result<Option<bool>> {
+    let text = fs::read_to_string(manifest)?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("reading {}", manifest.display()))?;
+    let Some(table) = doc.get_mut("packages").and_then(|t| t.as_table_like_mut()) else {
+        return Ok(None);
+    };
+    if table.contains_key(package) {
+        return Ok(Some(false));
+    }
+    table.insert(package, toml_edit::value("*"));
+    fs::write(manifest, doc.to_string())?;
+    Ok(Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn an_id_is_made_of_the_name() {
+        let id = |n: &str| names(Path::new(n)).unwrap().1;
+        assert_eq!(id("x"), "x");
+        assert_eq!(id("games/My Tavern"), "my_tavern");
+        assert_eq!(id("lantern-quest.2"), "lantern_quest_2");
+        assert_eq!(id("___"), "game");
+        assert_eq!(names(Path::new("a/b/Float")).unwrap().0, "Float");
+    }
+
+    #[test]
+    fn a_name_that_would_break_a_string_is_refused() {
+        for bad in ["say \"hi\"", "a{b", "tab\there", "back`tick"] {
+            assert!(names(Path::new(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// ADR 0138 decision 7 (#1624): the 2d template leaves out physics,
+    /// first-person, rig, particles, terrain, grass (#1742), panels, ocean,
+    /// invert (#1915, the first style package), palette-style, contour,
+    /// kuwahara, display-bloom, reality, watercolor, pencil and ascii (#1916), each a standard package of the engine's manifests, and lists sprite
+    /// (#1665); walk and blank list nothing, so every standard package is
+    /// in. CI's `kernel 2d` job builds and plays the 2d project with the
+    /// rest of the tier set false too.
+    #[test]
+    fn the_2d_template_leaves_out_seventeen_standard_packages() {
+        let flint_toml = SHARED[0].1;
+        let listed = |t: Template| -> toml::Table {
+            let text = fill(
+                flint_toml,
+                &[("packages", t.packages()), ("id", "x"), ("schemas", "[]")],
+            );
+            let doc: toml::Table = text.parse().unwrap();
+            doc["packages"].as_table().unwrap().clone()
+        };
+        let two_d = listed(Template::TwoD);
+        let mut off: Vec<&str> = two_d
+            .iter()
+            .filter(|(_, v)| v.as_bool() == Some(false))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        off.sort();
+        assert_eq!(
+            off,
+            [
+                "ascii",
+                "contour",
+                "display-bloom",
+                "first-person",
+                "grass",
+                "invert",
+                "kuwahara",
+                "ocean",
+                "palette-style",
+                "panels",
+                "particles",
+                "pencil",
+                "physics",
+                "reality",
+                "rig",
+                "terrain",
+                "watercolor"
+            ]
+        );
+        assert_eq!(two_d.len(), 18, "{two_d:?}");
+        assert_eq!(two_d["sprite"].as_str(), Some("*"), "{two_d:?}");
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        for name in off {
+            let manifest = std::fs::read_to_string(packages.join(name).join("package.toml"))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                manifest.contains("tier = \"standard\""),
+                "{name} is no standard package"
+            );
+        }
+        for t in [Template::Walk, Template::Blank] {
+            assert!(listed(t).is_empty(), "{}", t.name());
+        }
+    }
+
+    /// #1897: a new game's `flint.toml`, `CLAUDE.md` and `AGENTS.md` each
+    /// name the standard and the feature packages by hand. Each list must
+    /// be exactly its tier's manifests under `packages/`, so the next
+    /// standard package can't be left out of them, as grass (#1742) and
+    /// ocean (#1741) were; and the prose about the 2d template counts and
+    /// names the lines it writes.
+    #[test]
+    fn each_templates_package_lists_are_the_manifests_tiers() {
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        let mut tier: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in std::fs::read_dir(&packages).unwrap() {
+            let manifest = entry.unwrap().path().join("package.toml");
+            let Ok(text) = std::fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let doc: toml::Table = text.parse().unwrap();
+            let p = doc["package"].as_table().unwrap();
+            tier.entry(p["tier"].as_str().unwrap().to_owned())
+                .or_default()
+                .insert(p["name"].as_str().unwrap().to_owned());
+        }
+        let standard = &tier["standard"];
+        let feature = &tier["feature"];
+        assert!(standard.contains("grass") && standard.contains("ocean"));
+
+        let file = |name: &str| SHARED.iter().find(|f| f.0 == name).unwrap().1;
+        let between = |text: &'static str, from: &str, to: &str| -> &'static str {
+            let start = text
+                .find(from)
+                .unwrap_or_else(|| panic!("no {from:?} in the template"))
+                + from.len();
+            let len = text[start..]
+                .find(to)
+                .unwrap_or_else(|| panic!("no {to:?} after {from:?}"));
+            &text[start..start + len]
+        };
+        // `name` spans, a span's first word (`living = "*"` is living).
+        let quoted = |span: &str| -> BTreeSet<String> {
+            span.split('`')
+                .skip(1)
+                .step_by(2)
+                .filter_map(|q| q.split_whitespace().next())
+                .map(str::to_owned)
+                .collect()
+        };
+        let words = |span: &str| -> BTreeSet<String> {
+            span.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let toml = file("flint.toml");
+        let lists = [
+            (
+                "flint.toml, standard",
+                words(between(toml, "standard packages (", ")")),
+                standard,
+            ),
+            (
+                "flint.toml, feature",
+                quoted(between(
+                    toml,
+                    "feature package is in only",
+                    "Leaving one out",
+                )),
+                feature,
+            ),
+            (
+                "CLAUDE.md, standard",
+                quoted(between(
+                    file("CLAUDE.md"),
+                    "standard packages are in unless set to `false`:",
+                    "A feature package",
+                )),
+                standard,
+            ),
+            (
+                "CLAUDE.md, feature",
+                quoted(between(
+                    file("CLAUDE.md"),
+                    "A feature package is in only when listed:",
+                    "The 2d template",
+                )),
+                feature,
+            ),
+            (
+                "AGENTS.md, standard",
+                quoted(between(file("AGENTS.md"), "the standard packages (", ")")),
+                standard,
+            ),
+            (
+                "AGENTS.md, feature",
+                quoted(between(
+                    file("AGENTS.md"),
+                    "The feature packages",
+                    "are in only when listed",
+                )),
+                feature,
+            ),
+        ];
+        for (list, named, manifests) in lists {
+            assert_eq!(
+                &named, manifests,
+                "{list}: its list isn't the tier's manifests"
+            );
+        }
+
+        let off: BTreeSet<String> = Template::TwoD
+            .packages()
+            .lines()
+            .filter(|l| l.contains("= false"))
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        let count = [
+            "",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "ten",
+            "eleven",
+            "twelve",
+            "thirteen",
+            "fourteen",
+            "fifteen",
+            "sixteen",
+            "seventeen",
+            "eighteen",
+        ][off.len()];
+        assert!(
+            file("AGENTS.md").contains(&format!("{count} `= false` lines")),
+            "AGENTS.md doesn't say {count} `= false` lines"
+        );
+        let mut said = quoted(between(
+            file("CLAUDE.md"),
+            &format!("The 2d template sets {count} to `false`:"),
+            ", each with a comment",
+        ));
+        said.remove("false");
+        assert_eq!(said, off, "CLAUDE.md's 2d sentence");
+    }
+
+    #[test]
+    fn no_template_file_leaves_a_key_unfilled() {
+        // Every `{{key}}` a template file uses is one `run` fills
+        let known = [
+            "engine_section",
+            "schemas_section",
+            "script_docs",
+            "bundle_engine",
+            "template_blurb",
+            "scripts_note",
+            "controls",
+            "menu_lib",
+            "template",
+            "packages",
+            "engine",
+            "schemas",
+            "name",
+            "id",
+            "engine_crates",
+            "package",
+            "snake",
+            "crate",
+        ];
+        let sections = [
+            template!("shared/engine-path.md"),
+            template!("shared/engine-subtree.md"),
+            template!("shared/engine-none.md"),
+            template!("shared/schemas-engine.md"),
+            template!("shared/schemas-none.md"),
+            template!("shared/scripts-engine.md"),
+            template!("shared/scripts-none.md"),
+        ];
+        let files = SHARED
+            .iter()
+            .chain(PACKAGE)
+            .chain(Template::Walk.files())
+            .chain(Template::Blank.files())
+            .chain(Template::TwoD.files())
+            .chain(std::iter::once(&MENU_LIB))
+            .map(|(_, text)| *text)
+            .chain(sections);
+        for text in files {
+            let mut rest = text;
+            while let Some(at) = rest.find("{{") {
+                let after = &rest[at + 2..];
+                let end = after.find("}}").expect("an unclosed {{");
+                assert!(
+                    known.contains(&&after[..end]),
+                    "unknown key {{{{{}}}}}",
+                    &after[..end]
+                );
+                rest = &after[end + 2..];
+            }
+        }
+    }
 }

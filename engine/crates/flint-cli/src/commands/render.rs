@@ -1,805 +1,1022 @@
-//! Headless scene-to-PNG render command
+//! Headless scene-to-PNG render command, and since #216 the same at a chosen game
+//! time, across a sweep of a wooze knob, or as an animated GIF of a span of time.
+//!
+//! Two paths share the flags. A still of a scene with nothing on a clock, a
+//! style, post or look sweep (#353), a `--frames` sequence (#345) and a look
+//! refine (#357) draw on one renderer, a column's post-processing swapped in
+//! before each draw. A render that needs clocks (`--time`, a `wooze.*` sweep,
+//! `--scripts`, `--report json`, or a scene with living props or a `[wooze]`
+//! table) goes through [`Stage`]s instead: one scene loaded into one renderer a
+//! column, each with its own clocks, since a prop's state is the whole of its
+//! history. A span is the stages captured again and again as their clocks move
+//! on (#487 joined the two behind one `--sweep`).
+//!
+//! A stage's scene is a `flint_player::HeadlessGame` (#725): the player's
+//! game core, stepped a fixed step at a time through the player's own frame
+//! order (`game_core::step`), with its living props, wooze field and, with
+//! `--scripts` (#8), the scene's Rhai scripts and their commands.
+//! `--expression-timeline` feeds `expression()` from a file on that clock.
+//! Same scene, same timeline, same pixels.
 
-use anyhow::{Context, Result};
+use super::gif_writer;
+use super::render_plan::{self, TimeSpec};
+use super::render_post::{self, legacy_render_mode, post_process_config};
+use super::render_report::{self, CaptureReport};
+use anyhow::{anyhow, Context, Result};
 use flint_core::components as comp;
-use flint_core::toml_util::{toml_f32, toml_vec3};
+use flint_core::load_report;
 use flint_core::Vec3;
-use flint_player::spline_gen;
+use flint_package::debug_view::DebugChoice;
+use flint_package::CapturePose;
+use flint_player::{ExpressionTimeline, HeadlessGame, ScriptLook};
 use flint_render::model_loader::{self, ModelLoadConfig};
-use flint_render::{Camera, DebugMode, HeadlessContext, RendererConfig, SceneRenderer};
-use flint_scene::load_scene;
+use flint_render::{
+    Camera, DebugMode, FrameInputs, HeadlessContext, RendererConfig, SceneRenderer,
+};
+// A scene loaded for drawing, its failure naming the file (#1044)
+use super::common_args::load_settled;
 use flint_schema::SchemaRegistry;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(clap::Args)]
-pub struct RenderArgs {
-    /// Path to scene file
-    #[arg(required_unless_present = "list_gpus", default_value = "")]
-    pub scene: String,
+/// With `--report json`, stdout is the report and everything else goes to stderr.
+static HUMAN_TO_STDERR: AtomicBool = AtomicBool::new(false);
 
-    /// Output image path
-    #[arg(short, long, default_value = "render.png")]
-    pub output: String,
+/// `println!` for the human lines; see [`HUMAN_TO_STDERR`]. The global
+/// `--json` sends them to stderr too (`crate::output`).
+macro_rules! say {
+    ($($t:tt)*) => {
+        if HUMAN_TO_STDERR.load(Ordering::Relaxed) || crate::output::stdout_reserved() {
+            eprintln!($($t)*)
+        } else {
+            println!($($t)*)
+        }
+    };
+}
 
-    /// Image width in pixels
-    #[arg(long, default_value = "1920")]
-    pub width: u32,
+/// `--report json`: the living props' report on stdout (#216), not a file.
+const REPORT_TO_STDOUT: &str = "json";
 
-    /// Image height in pixels
-    #[arg(long, default_value = "1080")]
-    pub height: u32,
+pub use super::render_args::RenderArgs;
 
-    /// Paths to schemas directories (can specify multiple)
-    #[arg(long, default_value = "schemas", action = clap::ArgAction::Append)]
-    pub schemas: Vec<String>,
+// One module a render path (#1145), each a child of this one so it shares
+// these imports, `say!` and the helpers every path draws with.
+#[path = "render_sequence.rs"]
+mod sequence;
+#[path = "render_stage.rs"]
+mod stage;
+#[path = "render_stages.rs"]
+mod stages;
+#[path = "render_still.rs"]
+mod still;
+use sequence::*;
+use stage::*;
+use stages::*;
+use still::*;
 
-    /// Camera orbit distance
-    #[arg(long)]
-    pub distance: Option<f32>,
+/// `--list-styles [--json]`: the registry as text or JSON, with the user
+/// styles beside the scene when one is given.
+fn list_styles(args: &RenderArgs) -> Result<()> {
+    use flint_render::stylize::catalog;
+    // The scene's user styles, and its palettes and fonts as choices (#322)
+    // found from the scene's project by the one asset search (ADR 0114);
+    // with no scene, from the working directory
+    let assets = match args.scene.is_empty() {
+        true => flint_core::project::AssetScope::for_dir(Path::new(".")),
+        false => flint_core::project::AssetScope::for_scene(Path::new(&args.scene)),
+    };
+    let mut styles =
+        crate::base_styles_for((!args.scene.is_empty()).then(|| Path::new(&args.scene)));
+    if !args.scene.is_empty() {
+        for message in styles.load_for(&assets) {
+            eprintln!("warning: {message}");
+        }
+    }
+    if crate::output::json() {
+        crate::output::document(&serde_json::to_value(catalog::catalog_in(
+            &styles, &assets,
+        ))?);
+    } else {
+        print!("{}", catalog::catalog_text_in(&styles, &assets));
+    }
+    Ok(())
+}
 
-    /// Camera horizontal angle in degrees
-    #[arg(long)]
-    pub yaw: Option<f32>,
+/// `--list-effects [--json]`: every built-in post effect's keys (#741).
+fn list_effects(_args: &RenderArgs) -> Result<()> {
+    use flint_schema::post_effects;
+    if crate::output::json() {
+        crate::output::document(&serde_json::to_value(post_effects::EFFECTS)?);
+    } else {
+        print!("{}", post_effects::catalog_text());
+    }
+    Ok(())
+}
 
-    /// Camera vertical angle in degrees
-    #[arg(long)]
-    pub pitch: Option<f32>,
+/// A GPU kept between renders in one process (#329). `flint render` makes
+/// its own; `flint goldens` hands every case the same one, so a suite pays
+/// for one device instead of one a case. Each render still builds its own
+/// `SceneRenderer`, so its state is its own; with
+/// `flint_render::pipeline_cache` on (`flint goldens`, #911) the pipelines
+/// it builds are the ones an earlier case built on this device.
+#[derive(Default)]
+pub struct RenderHost {
+    ctx: Option<HeadlessContext>,
+    /// The `--gpu` the device was made for.
+    gpu: Option<String>,
+    /// Devices made so far (one, unless a case asked for another GPU).
+    pub devices_made: usize,
+    /// The styles the last render drew with (#742): each render has its
+    /// own, and `flint goldens` checks a case's user-style errors here.
+    styles: Option<flint_render::stylize::StyleRegistry>,
+}
 
-    /// Camera look-at point (comma-separated x,y,z)
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec3)]
-    pub target: Option<[f32; 3]>,
+impl RenderHost {
+    /// Every user style error the last render met, as `flint render` warns
+    /// of them: a `.shader.toml` that didn't load, or a shader that didn't
+    /// build.
+    pub fn style_errors(&self) -> Vec<(String, String)> {
+        self.styles.as_ref().map_or_else(Vec::new, |s| s.errors())
+    }
 
-    /// Field of view in degrees
-    #[arg(long)]
-    pub fov: Option<f32>,
+    /// Let the device go; the next render makes a new one. For after a
+    /// panic, when the device may be in no state to trust.
+    pub fn drop_device(&mut self) {
+        self.ctx = None;
+        // What was kept holds the old device; none of it is the next one's
+        flint_render::pipeline_cache::clear();
+    }
 
-    /// Disable ground grid
-    #[arg(long)]
-    pub no_grid: bool,
-
-    /// Debug visualization mode
-    #[arg(long, value_parser = crate::commands::common_args::parse_debug_mode)]
-    pub debug_mode: Option<String>,
-
-    /// Enable wireframe overlay on solid geometry
-    #[arg(long)]
-    pub wireframe_overlay: bool,
-
-    /// Show face-normal direction arrows
-    #[arg(long)]
-    pub show_normals: bool,
-
-    /// Disable tone mapping for raw linear output
-    #[arg(long)]
-    pub no_tonemapping: bool,
-
-    /// Disable shadow mapping
-    #[arg(long)]
-    pub no_shadows: bool,
-
-    /// Shadow map resolution per cascade (default: 2048, the renderer's
-    /// construction default)
-    #[arg(long, default_value = "2048")]
-    pub shadow_resolution: u32,
-
-    /// Disable post-processing (bloom, vignette, tonemapping in composite pass)
-    #[arg(long)]
-    pub no_postprocess: bool,
-
-    /// MSAA sample count for the scene passes: 1 (off) or 4 (ADR 0058).
-    /// Default 1 keeps headless pixel gates single-sample.
-    #[arg(long, default_value = "1")]
-    pub msaa: u32,
-
-    /// Bloom intensity (enables bloom; default: 0.04)
-    #[arg(long)]
-    pub bloom_intensity: Option<f32>,
-
-    /// Bloom brightness threshold (default: 1.0)
-    #[arg(long)]
-    pub bloom_threshold: Option<f32>,
-
-    /// Exposure multiplier (default: 1.0)
-    #[arg(long)]
-    pub exposure: Option<f32>,
-
-    /// SSAO sample radius (default: 0.5)
-    #[arg(long)]
-    pub ssao_radius: Option<f32>,
-
-    /// SSAO intensity multiplier (default: 1.0, 0 = disabled)
-    #[arg(long)]
-    pub ssao_intensity: Option<f32>,
-
-    /// SSAO hemisphere samples per pixel, 1-64 (default: 64; the kernel is
-    /// strided so lower counts keep full radius coverage)
-    #[arg(long)]
-    pub ssao_samples: Option<u32>,
-
-    /// Fog density (enables fog; default: 0.02, 0 = disabled)
-    #[arg(long)]
-    pub fog_density: Option<f32>,
-
-    /// Fog color as comma-separated R,G,B (default: 0.7,0.75,0.82)
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec3)]
-    pub fog_color: Option<[f32; 3]>,
-
-    /// Fog height falloff (enables height fog; default: 0.1)
-    #[arg(long)]
-    pub fog_height_falloff: Option<f32>,
-
-    /// Dither intensity (enables ordered dither; default: 0.03, 0 = disabled)
-    #[arg(long)]
-    pub dither_intensity: Option<f32>,
-
-    /// Desaturation toward ash-grey (0 = full color, 1 = fully drained)
-    #[arg(long)]
-    pub desaturate: Option<f32>,
-
-    /// Oren-Nayar diffuse blend (0 = legacy Lambert, 1 = full Oren-Nayar;
-    /// sigma comes from material roughness)
-    #[arg(long)]
-    pub oren_nayar: Option<f32>,
-
-    /// Charlie-sheen rim strength (0 = off; keep <= ~0.3)
-    #[arg(long)]
-    pub sheen_strength: Option<f32>,
-
-    /// Charlie-sheen rim tint as comma-separated R,G,B (default: 1,1,1)
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec3)]
-    pub sheen_color: Option<[f32; 3]>,
-
-    /// Depth-of-field strength (0 = off/sharp, 1 = full defocus)
-    #[arg(long)]
-    pub dof: Option<f32>,
-
-    /// Depth-of-field focus plane distance in world units (default: 10.0)
-    #[arg(long)]
-    pub dof_focus: Option<f32>,
-
-    /// Depth-of-field focus half-width in world units (default: 5.0)
-    #[arg(long)]
-    pub dof_range: Option<f32>,
-
-    /// Volumetric light density (enables god rays; default: 1.0)
-    #[arg(long)]
-    pub volumetric_density: Option<f32>,
-
-    /// Volumetric ray-march sample count (default: 32)
-    #[arg(long)]
-    pub volumetric_samples: Option<u32>,
-
-    /// Kuwahara filter radius (enables Kuwahara; default: 4)
-    #[arg(long)]
-    pub kuwahara_radius: Option<u32>,
-
-    /// Kuwahara sector sharpness (default: 8.0)
-    #[arg(long)]
-    pub kuwahara_sharpness: Option<f32>,
-
-    /// Kuwahara sector hardness (default: 8.0)
-    #[arg(long)]
-    pub kuwahara_hardness: Option<f32>,
-
-    /// Kuwahara anisotropy strength (0=isotropic, 1=full; default: 1.0)
-    #[arg(long)]
-    pub kuwahara_anisotropy: Option<f32>,
-
-    /// Stylized render mode (0=none, 1=matrix, 2=blood, 3=drunk, 4=tron,
-    /// 5=underwater)
-    #[arg(long)]
-    pub render_mode: Option<u32>,
-
-    /// Render mode blend strength 0..1 (default: 0.0)
-    #[arg(long)]
-    pub mode_mix: Option<f32>,
-
-    /// Render mode params as X,Y,Z,W. Tears 1-4: mask scale, mask style,
-    /// rate, spare. Underwater 5: eye depth m, sea energy, daylight, biolum
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec4)]
-    pub mode_params: Option<[f32; 4]>,
-
-    /// Film grain intensity (0 = off; ~0.02-0.05 is subtle)
-    #[arg(long)]
-    pub film_grain: Option<f32>,
-
-    /// Post time in seconds for grain/mode animation (default 0.0 —
-    /// headless renders are deterministic; two renders at the same value
-    /// are identical, different values differ)
-    #[arg(long)]
-    pub grain_time: Option<f32>,
-
-    /// Simulate particle emitters and effects for N seconds at a fixed
-    /// 1/60 s step before capturing (deterministic: same value, same
-    /// pixels). Default: no particles, so existing snapshots are unchanged
-    #[arg(long)]
-    pub particle_time: Option<f32>,
-
-    /// Color grade lift as R,G,B (per-channel add post-ACES; neutral 0,0,0)
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec3)]
-    pub grade_lift: Option<[f32; 3]>,
-
-    /// Color grade gamma as R,G,B (per-channel curve; neutral 1,1,1)
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec3)]
-    pub grade_gamma: Option<[f32; 3]>,
-
-    /// Color grade gain as R,G,B (per-channel multiply; neutral 1,1,1)
-    #[arg(long, value_parser = crate::commands::common_args::parse_vec3)]
-    pub grade_gain: Option<[f32; 3]>,
-
-    /// Enable the FXAA anti-aliasing pass
-    #[arg(long)]
-    pub fxaa: bool,
-    /// GPU adapter to use (case-insensitive substring of the adapter name,
-    /// e.g. "NVIDIA"). Overrides WGPU_ADAPTER_NAME; default prefers the
-    /// high-performance adapter. Use --list-gpus to see names.
-    #[arg(long)]
-    pub gpu: Option<String>,
-
-    /// List available GPU adapters and exit
-    #[arg(long)]
-    pub list_gpus: bool,
+    fn context(
+        &mut self,
+        width: u32,
+        height: u32,
+        gpu: &Option<String>,
+    ) -> Result<&HeadlessContext> {
+        if self.ctx.is_some() && self.gpu != *gpu {
+            self.drop_device();
+        }
+        match &mut self.ctx {
+            Some(ctx) => ctx.resize(width, height),
+            None => {
+                let ctx = pollster::block_on(HeadlessContext::new(width, height))
+                    .context("Failed to create headless render context")?;
+                // What draws, once a device: WGPU_BACKEND is otherwise
+                // invisible, and on DX12 so is the shader compiler (#912)
+                say!(
+                    "GPU: {}",
+                    flint_render::gpu_select::adapter_line(&ctx.adapter_info)
+                );
+                self.ctx = Some(ctx);
+                self.gpu = gpu.clone();
+                self.devices_made += 1;
+            }
+        }
+        Ok(self.ctx.as_ref().unwrap())
+    }
 }
 
 pub fn run(args: RenderArgs) -> Result<()> {
-    if args.list_gpus {
-        for a in flint_render::list_adapters() {
-            println!("{a}");
+    // A package the project lists that this flint left out (#1335): the
+    // render would draw the scene without it
+    if let Some(unbuilt) = super::package::unbuilt_at(Path::new(&args.scene), &args.debug.schemas) {
+        return Err(unbuilt.into());
+    }
+    if args.out.watch {
+        return super::render_watch::run(fold_script_time(args));
+    }
+    let done = run_in(args, &mut RenderHost::default());
+    say_build_time();
+    // The DXIL the render compiled, on disk before the process ends (#1355)
+    if !flint_render::dxil_cache::flush(std::time::Duration::from_secs(10)) {
+        eprintln!("warning: the DXIL cache was still writing after 10 s; the next render compiles the rest");
+    }
+    done
+}
+
+/// What building pipelines cost this render, the number #1355 measures:
+/// this thread's build time (`pipeline_cache::thread_build_time`), and on
+/// DX12 what the DXIL cache answered.
+fn say_build_time() {
+    let ms = flint_render::pipeline_cache::thread_build_time().as_secs_f64() * 1000.0;
+    say!("Pipeline builds: {ms:.1} ms");
+    if let Some(cache) = flint_render::dxil_cache::report() {
+        if cache.hits + cache.misses > 0 {
+            say!("{cache}");
+        }
+    }
+}
+
+/// `flint render` on `host`'s GPU (made on first use).
+pub fn run_in(args: RenderArgs, host: &mut RenderHost) -> Result<()> {
+    render(&fold_script_time(args), host, None)
+}
+
+/// --script-time T is --scripts --time T (#371): everything after reads those.
+/// --strict-scripts runs them too (#693).
+fn fold_script_time(mut args: RenderArgs) -> RenderArgs {
+    if let Some(t) = args.clock.script_time.take() {
+        args.clock.time = Some(t);
+        args.clock.scripts = true;
+    }
+    if args.clock.strict_scripts || !args.clock.ui_show.is_empty() || args.clock.ui_focus.is_some()
+    {
+        args.clock.scripts = true;
+    }
+    args
+}
+
+/// One `flint render`. Under `--watch` a still (or a sweep) stays here
+/// after writing, drawing again on the same renderer for each save that
+/// only a user style's pass needs to see, and returns when one needs the
+/// scene loaded again ([`super::render_watch::Watch::redraws`]).
+pub(super) fn render(
+    args: &RenderArgs,
+    host: &mut RenderHost,
+    watch: Option<&mut super::render_watch::Watch>,
+) -> Result<()> {
+    if args.debug.list_gpus {
+        let adapters = flint_render::list_adapters();
+        if adapters.is_empty() {
+            eprintln!("No GPU adapters found: {}", flint_render::no_adapter_hint());
+        }
+        for a in &adapters {
+            say!("{a}");
+        }
+        crate::output::when_json(
+            || serde_json::json!({ "adapters": adapters.iter().map(|a| a.to_string()).collect::<Vec<_>>() }),
+        );
+        return Ok(());
+    }
+    if args.debug.list_styles {
+        return list_styles(args);
+    }
+    if args.debug.list_effects {
+        return list_effects(args);
+    }
+    if args.look.as_deref() == Some("help") {
+        let help = super::look::help(&args.scene);
+        if crate::output::json() {
+            crate::output::document(&serde_json::json!({ "help": help }));
+        } else {
+            print!("{help}");
         }
         return Ok(());
     }
-    flint_render::set_gpu_override(args.gpu.clone());
-    // Merge explicit schemas with auto-discovered dirs from scene path
-    let mut all_schemas = args.schemas.clone();
-    for dir in flint_schema::discover_schema_dirs(&args.scene) {
-        let s = dir.to_string_lossy().into_owned();
-        if !all_schemas.contains(&s) {
-            all_schemas.push(s);
-        }
+    if args.scene.is_empty() {
+        anyhow::bail!("a scene is required (flint render <scene.toml>)");
     }
-
-    // Load schemas from all directories
-    let existing: Vec<&str> = all_schemas
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|p| Path::new(p).exists())
-        .collect();
-    let registry = if !existing.is_empty() {
-        SchemaRegistry::load_from_directories(&existing).context("Failed to load schemas")?
+    // `--load-report` (#1092): from here to the first capture, the scene's
+    // read its first stage
+    if args.measure.load_report {
+        load_report::begin(
+            load_report::LoadKind::Render,
+            flint_core::project::shown(Path::new(&args.scene)),
+        );
+    }
+    let read = flint_core::frame_notes::begin(flint_core::frame_notes::NoteKind::SceneRead, || {
+        args.scene.clone()
+    });
+    if !args.sweeps.variant.is_empty() || args.sweeps.variants.is_some() {
+        return super::variants::run(args, host);
+    }
+    if !args.sweeps.zoom.is_empty() {
+        anyhow::bail!("--zoom crops each variant's frame: add --variant or --variants");
+    }
+    let report_json = args.measure.report.as_deref() == Some(REPORT_TO_STDOUT);
+    HUMAN_TO_STDERR.store(report_json, Ordering::Relaxed);
+    // A mesh sequence (#222) is its own span: its files are the frames
+    let meshes = super::mesh_seq::resolve(&args.seq.mesh)?;
+    if args.strip.strip {
+        render_plan::check_strip_output(&args.output)?;
+        render_plan::strip_times(args.clock.time.as_ref(), args.strip.every)?;
+    } else if meshes.is_empty() {
+        render_plan::check_output(&args.output, args.clock.time.as_ref())?;
     } else {
-        println!("Warning: No schemas directories found");
-        SchemaRegistry::new()
-    };
-
-    // Load scene
-    let (mut world, scene_file) =
-        load_scene(&args.scene, &registry).context("Failed to load scene")?;
-    println!("Loaded scene: {}", scene_file.scene.name);
-    println!("Entities: {}", world.entity_count());
-
-    // Create headless context
-    let ctx = pollster::block_on(HeadlessContext::new(args.width, args.height))
-        .context("Failed to create headless render context")?;
-
-    // Configure camera — scene-level first, then CLI overrides take precedence
-    let mut camera = Camera::new();
-    camera.aspect = ctx.aspect_ratio();
-
-    // Apply scene-level camera configuration
-    let mut scene_set_position = false;
-    if let Some(cam_def) = &scene_file.camera {
-        if cam_def.projection == "orthographic" {
-            camera.orthographic = true;
-            if cam_def.ortho_height > 0.0 {
-                camera.ortho_height = cam_def.ortho_height;
-            }
-        }
-        if let Some(pos) = cam_def.position {
-            camera.position = Vec3::new(pos[0], pos[1], pos[2]);
-            scene_set_position = true;
-        }
-        if let Some(target) = cam_def.target {
-            camera.target = Vec3::new(target[0], target[1], target[2]);
-        }
-        if let Some(fov) = cam_def.fov {
-            camera.fov = fov;
-        }
-        if let Some(near) = cam_def.near {
-            camera.near = near;
-        }
-        if let Some(far) = cam_def.far {
-            camera.far = far;
-        }
+        check_mesh_output(args, meshes[0].files.len())?;
     }
-
-    // Derive orbit parameters from position/target so update_orbit() is consistent
-    if scene_set_position {
-        let dir = camera.position - camera.target;
-        camera.distance = dir.length();
-        if camera.distance > 0.001 {
-            let n = dir * (1.0 / camera.distance);
-            camera.pitch = n.y.asin();
-            camera.yaw = n.x.atan2(n.z);
-        }
-    }
-
-    // CLI overrides take precedence
-    if let Some(d) = args.distance {
-        camera.distance = d;
-    }
-    if let Some(y) = args.yaw {
-        camera.yaw = y.to_radians();
-    }
-    if let Some(p) = args.pitch {
-        camera.pitch = p.to_radians();
-    }
-    if let Some(t) = args.target {
-        camera.target = Vec3::new(t[0], t[1], t[2]);
-    }
-    if let Some(f) = args.fov {
-        camera.fov = f;
-    }
-    camera.update_orbit();
-
-    // Create scene renderer
-    let mut renderer = SceneRenderer::new_headless(
-        &ctx.device,
-        &ctx.queue,
-        ctx.format,
-        ctx.width,
-        ctx.height,
-        RendererConfig {
-            show_grid: !args.no_grid,
-            sample_count: args.msaa,
-        },
+    let wants_flips = args.seq.flip_stats || args.seq.flip_json.is_some();
+    let wants_text = args.out.ascii_text.is_some() || args.out.ascii_text_ansi.is_some();
+    let grid = super::sweep::SweepGrid::new(&args.sweeps.sweep).map_err(|e| anyhow::anyhow!(e))?;
+    let view = super::sweep::CellView::from_args(
+        args.sweeps.sweep_crop,
+        args.sweeps.sweep_scale.as_deref(),
     );
-
-    // Scene-authored hemisphere ambient + diffuse wrap (absent = renderer default)
-    if let Some(env) = &scene_file.environment {
-        if env.ambient_sky.is_some() || env.ambient_ground.is_some() {
-            renderer.set_ambient(
-                env.ambient_sky
-                    .unwrap_or(flint_render::LightUniforms::DEFAULT_AMBIENT_SKY),
-                env.ambient_ground
-                    .unwrap_or(flint_render::LightUniforms::DEFAULT_AMBIENT_GROUND),
+    if grid.is_none() && (args.sweeps.sweep_crop.is_some() || args.sweeps.sweep_scale.is_some()) {
+        anyhow::bail!("--sweep-crop and --sweep-scale shape a sweep's cells: add a --sweep");
+    }
+    if wants_text && grid.is_some() {
+        anyhow::bail!("--ascii-text writes one frame's grid: drop --sweep");
+    }
+    let sequence = args.seq.frames.is_some() || !meshes.is_empty();
+    if sequence && grid.is_some() {
+        anyhow::bail!("--frames and --mesh draw one sequence: drop --sweep");
+    }
+    if let Some(grid) = grid.as_ref().filter(|g| g.wooze_knob().is_some()) {
+        check_wooze_sweep(args, grid)?;
+    }
+    if let Some(dt) = args.seq.frame_dt {
+        if !(dt.is_finite() && dt > 0.0) {
+            anyhow::bail!("--frame-dt must be a positive number of seconds");
+        }
+    }
+    let camera_path = args
+        .seq
+        .camera_path
+        .as_deref()
+        .map(super::frame_seq::CameraPath::load)
+        .transpose()?;
+    // User-authored styles (#274): registered before anything reads a
+    // `[post_process.styles]` table, a look or a --style that names one
+    // The scene's project, found once: its user styles, looks, palettes,
+    // glyph sets and papers are all searched from it (ADR 0114). Its binding
+    // registers the user styles, and every renderer binds it (#739)
+    let binding = flint_render::SceneBinding::over(
+        flint_core::project::AssetScope::for_scene(Path::new(&args.scene)),
+        &crate::base_styles_for(Some(Path::new(&args.scene))),
+    );
+    for message in binding.style_messages() {
+        eprintln!("warning: {message}");
+    }
+    // The registry this render draws with (#742), shared with the host for
+    // its errors: a build error lands in both
+    let styles = binding.styles().clone();
+    host.styles = Some(styles.clone());
+    let assets = binding.assets().clone();
+    args.style
+        .check(&styles)
+        .map_err(|e| anyhow::anyhow!("--style: {e}"))?;
+    render_post::check(args, &styles)?;
+    let look = args
+        .look
+        .as_deref()
+        .map(|name| flint_render::look::find_in(name, &assets).map_err(anyhow::Error::msg))
+        .transpose()?;
+    let (width, height) = match grid {
+        Some(_) => view.render_size(args.width, args.height),
+        // A sheet's cells, and a GIF small enough to move
+        None if args.seq.sheet || (!meshes.is_empty() && render_plan::is_gif(&args.output)) => {
+            let (w, h) = render_plan::default_size(args.seq.sheet, !args.seq.sheet);
+            (args.width.unwrap_or(w), args.height.unwrap_or(h))
+        }
+        // A refine's rounds are sheet cells too
+        None if refines(args).is_some() => {
+            let (w, h) = super::sweep::CELL_SIZE;
+            (args.width.unwrap_or(w), args.height.unwrap_or(h))
+        }
+        None => (args.width.unwrap_or(1920), args.height.unwrap_or(1080)),
+    };
+    view.check(width, height).map_err(|e| anyhow::anyhow!(e))?;
+    let reference = args
+        .measure
+        .reference
+        .as_deref()
+        .map(super::look_measure::load_reference)
+        .transpose()?;
+    if (args.measure.report.is_some() || reference.is_some()) && sequence {
+        anyhow::bail!(
+            "--report / --reference measure one frame or a sweep: drop --frames / --mesh"
+        );
+    }
+    if (args.measure.frame_dump.is_some() || args.measure.frame_capture.is_some())
+        && (sequence || grid.is_some())
+    {
+        anyhow::bail!(
+            "--frame-dump / --frame-capture record one frame: drop --frames / --mesh / --sweep \
+             (a span's last frame is recorded: --time 0..4 --frame-capture f.flintframe)"
+        );
+    }
+    if args.clock.time.is_some() && sequence {
+        anyhow::bail!(
+            "--time and --frames / --mesh each draw a span: --time 0..4 -o x.gif, or a sequence"
+        );
+    }
+    if let (Some(frames), Some(first)) = (args.seq.frames, meshes.first()) {
+        if frames as usize != first.files.len() {
+            anyhow::bail!(
+                "--frames {frames} but --mesh {} has {} files: a mesh sequence draws a frame \
+                 a file, so drop --frames",
+                first.entity,
+                first.files.len()
             );
         }
-        if let Some(wrap) = env.diffuse_wrap {
-            renderer.set_diffuse_wrap(wrap);
+    }
+    flint_render::set_gpu_override(args.debug.gpu.clone());
+    // The one resolver (ADR 0114): --schemas, else the manifest, else discovery
+    let (registry, schema_dirs) =
+        super::common_args::load_schemas(Some(&args.scene), &args.debug.schemas)?;
+    super::common_args::warn_dropped_schemas(&schema_dirs);
+    if schema_dirs.dirs.is_empty() {
+        eprintln!("Warning: No schemas directories found");
+    }
+    // Its archetypes' placeholder boxes, from the same schemas (#751)
+    let binding = binding.with_archetypes(&registry);
+
+    // Load scene. Its styles are its own registry's (#742), so a user style
+    // an earlier render in this process loaded (a case before this one in
+    // `flint goldens`, #911) from a folder this scene can't see is not one
+    let (mut world, scene_file) = load_settled(&args.scene, &registry)?;
+    // An entity's fields from --set, and every entity --sweep's values
+    // checked, before anything binds the world (#1699)
+    render_post::lay_entity_sets(args, &mut world, &registry)?;
+    drop(read);
+    say!("Loaded scene: {}", scene_file.scene.name);
+    say!("Entities: {}", world.entity_count());
+    // A scene that opens already running (#1760) is the player's to warm: a
+    // capture's clock starts at the scene's start, so say where its first
+    // frame is
+    if let Some(seconds) = scene_file.scene.prewarm.filter(|s| *s > 0.0) {
+        eprintln!(
+            "Warning: the scene prewarms {seconds} s in the player; a render starts at its \
+             start, so --script-time {seconds} draws what the player's first frame shows"
+        );
+    }
+    // The particles are the particles package's (#1622): a flint without it
+    // can't step any, so a render that asks for them names the package
+    if args.clock.particle_time.is_some() && particles().is_none() {
+        return Err(super::absent::missing_component_owner(
+            "flint render --particle-time",
+            flint_core::components::PARTICLE_EMITTER,
+        ));
+    }
+    // An echoes column with nothing to echo would draw the same picture
+    // in every column (#531)
+    if let Some(grid) = grid.as_ref().filter(|g| g.writes_tables()) {
+        if stages().is_none() {
+            return Err(undrawn_sweep(grid));
         }
-        if let Some(oren) = env.oren_nayar {
-            renderer.set_oren_nayar(oren);
-        }
-        if let Some(strength) = env.sheen_strength {
-            renderer.set_sheen(env.sheen_color.unwrap_or([1.0; 3]), strength);
+        if !living_wanted(&world) {
+            anyhow::bail!(
+                "--sweep {}: this scene has no living props, so [living] echoes draws \
+                 nothing (a living prop is a model with a living_prop component whose \
+                 asset names a [living] spec)",
+                grid.name()
+            );
         }
     }
-    // CLI overrides win over scene-authored values
-    if let Some(oren) = args.oren_nayar {
-        renderer.set_oren_nayar(oren);
-    }
-    if let Some(strength) = args.sheen_strength {
-        renderer.set_sheen(args.sheen_color.unwrap_or([1.0; 3]), strength);
+    for binding in &meshes {
+        bind_mesh(&mut world, binding)?;
     }
 
-    // Load models and textures from the scene
-    let config = ModelLoadConfig::from_scene_path(&args.scene);
-    model_loader::load_models_from_world(
-        &mut world,
-        &mut renderer,
+    // Every column's post-processing, worked out (and checked) before any
+    // GPU work: the scene's block, under the look, under the column.
+    // A scene's own look (#356) goes under its keys first; --look then
+    // goes over the result
+    let scene_pp = scene_file
+        .post_process
+        .as_ref()
+        .map(|def| flint_render::look::resolve_scene_in(def, Path::new(&args.scene), &assets));
+    let scene_pp = scene_pp.as_ref();
+    if let Some(name) = scene_pp.and_then(|d| d.look.as_deref()) {
+        say!("Scene look: {name}");
+    }
+    let base_pp = super::sweep::base_def(scene_pp, look.as_ref())?;
+    let cells = grid.as_ref().map_or(vec![(0, 0)], |g| g.cells());
+    let mut configs = Vec::new();
+    for &(c, r) in &cells {
+        let def = match &grid {
+            Some(grid) => grid.cell_def(c, r, scene_pp, look.as_ref(), &args.scene)?,
+            None => base_pp.clone(),
+        };
+        let mut config = post_process_config(args, def.as_ref(), &styles)?;
+        for spec in grid.as_ref().map_or(Vec::new(), |g| g.cell_styles(c, r)) {
+            flint_render::stylize::apply_style_spec(&mut config, &spec, &styles)
+                .map_err(|e| anyhow::anyhow!("--sweep: {e}"))?;
+        }
+        configs.push(config);
+    }
+    if let Some(look) = &look {
+        say!("Look: {} ({})", look.name, look.source);
+    }
+    let reference = measured_reference(args, reference, &configs[0])?;
+    // A reference grid scores frames by their glyphs: every frame's grid is read
+    let reads_glyphs = reference.as_ref().is_some_and(|r| r.ink.is_some());
+
+    // A render with clocks goes through stages (#216, #487), and so does
+    // a sweep of an entity's field: a world a cell, each bound once (#1699)
+    let timed = args.clock.time.is_some()
+        || grid.as_ref().is_some_and(|g| g.wooze_knob().is_some())
+        || grid.as_ref().is_some_and(|g| g.writes_entities())
+        || args.clock.scripts
+        || args.clock.expression_timeline.is_some()
+        || report_json
+        || living_wanted(&world)
+        || scene_file.tables.contains_key("wooze");
+    if timed && !meshes.is_empty() {
+        anyhow::bail!(
+            "--mesh draws its files on one still renderer, and this render has clocks \
+             (--time, --scripts, --report json, a wooze sweep, living props or a [wooze] \
+             table): render the meshes in a scene without them"
+        );
+    }
+    if timed {
+        return run_stages(
+            args,
+            host,
+            StagedRender {
+                registry: &registry,
+                binding: &binding,
+                first: (world, scene_file),
+                grid: grid.as_ref(),
+                configs,
+                report_json,
+                view,
+                scene_pp,
+                look,
+                reference,
+                camera_path: camera_path.as_ref(),
+            },
+        );
+    }
+    render_still(
+        args,
+        host,
+        watch,
+        StillRender {
+            world,
+            scene_file,
+            binding: &binding,
+            styles,
+            assets,
+            grid,
+            cells,
+            configs,
+            view,
+            size: (width, height),
+            scene_pp,
+            look,
+            reference,
+            camera_path,
+            meshes,
+            wants_text,
+            wants_flips,
+            reads_glyphs,
+            packages: registry.packages().cloned(),
+        },
+    )
+}
+
+/// The first capture is drawn: a load being recorded (`--load-report`,
+/// #1092) ends, says its table and is returned, for `--report json`.
+fn first_capture_done() -> Option<load_report::LoadReport> {
+    let report = load_report::finish()?;
+    say!("{}", report.table());
+    Some(report)
+}
+
+/// The render's point for the package that clocks a scene (#1558: living's
+/// props and wooze field), `None` in a flint without it.
+pub(super) fn stages() -> Option<&'static dyn flint_package::cli::render::StagePart> {
+    crate::points()
+        .get::<flint_package::cli::Stages>()
+        .map(|stages| stages.0)
+}
+
+/// The particles package's point (#1622): what a still, a sequence and a
+/// stage step a scene's particles through. `None` in a flint without it.
+pub(super) fn particles() -> Option<&'static flint_package::particles::Particles> {
+    crate::points().get::<flint_package::particles::Particles>()
+}
+
+/// A sweep of a key a package draws (a scene's field or tables), in a
+/// render with no part to draw it: the package whose manifest lists
+/// `render --sweep <key>` (`[provides] flags`), named from the manifests,
+/// so the render names none (#1333, #1595).
+pub(super) fn undrawn_sweep(grid: &crate::commands::sweep::SweepGrid) -> anyhow::Error {
+    let key = grid.package_key().unwrap_or_else(|| grid.name());
+    super::absent::missing_value(
+        &["render"],
+        "--sweep",
+        &key,
+        format!("flint render --sweep {}", grid.name()),
+    )
+}
+
+/// Whether the scene grows living props, as the player's load asks. Built
+/// without the living package (#1333) the player grows none, so a
+/// `living_prop` whose model is a `[living]` spec draws nothing (its load
+/// warns once).
+fn living_wanted(world: &flint_ecs::FlintWorld) -> bool {
+    stages().is_some_and(|stages| stages.grows(world))
+}
+
+/// One still frame, read back: under `config` when given (a sweep column,
+/// a refine candidate), each drawn as a first frame so no column inherits
+/// the last one's ASCII history (#277's hysteresis would carry glyphs
+/// across).
+fn draw_pixels(
+    ctx: &HeadlessContext,
+    renderer: &mut SceneRenderer,
+    camera: &Camera,
+    config: Option<flint_render::PostProcessConfig>,
+    world: Option<&flint_ecs::FlintWorld>,
+) -> Result<Vec<u8>> {
+    if let Some(config) = config {
+        renderer.set_post_process_config(config);
+        renderer.ensure_style_resources(&ctx.device);
+        renderer.ensure_fxaa_resources(&ctx.device);
+    }
+    renderer.reset_style_history();
+    // A scene's [panels] draw each panel's camera (#880)
+    renderer.render_frame_to(
         &ctx.device,
         &ctx.queue,
-        &config,
+        ctx.depth_target(),
+        camera,
+        &ctx.color_view,
+        world,
     );
+    pollster::block_on(ctx.read_pixels()).context("Failed to read rendered pixels")
+}
 
-    // Generate procedural geometry from spline + spline_mesh entities
-    spline_gen::load_splines(&args.scene, &mut world, &mut renderer, None, &ctx.device);
+/// The package that refines a look (`--ai-refine`, the ai package's since
+/// #1572), when this run has one and the line asks for a refine: its flags
+/// are in `render`'s slot only when the package is.
+fn refines(args: &RenderArgs) -> Option<&'static dyn flint_package::cli::look::LookRefine> {
+    let point = crate::points().get::<flint_package::cli::look::LookRefines>()?;
+    point
+        .0
+        .asked(args.packages.matches())
+        .then(|| point.0.as_ref())
+}
 
-    // Apply debug state
-    if let Some(mode_str) = &args.debug_mode {
-        let mode = match mode_str.as_str() {
-            "wireframe-overlay" => DebugMode::WireframeOverlay,
-            "wireframe" => DebugMode::WireframeOnly,
-            "normals" => DebugMode::Normals,
-            "depth" => DebugMode::Depth,
-            "uv" => DebugMode::UvChecker,
-            "unlit" => DebugMode::Unlit,
-            "metalrough" => DebugMode::MetallicRoughness,
-            _ => DebugMode::Pbr,
-        };
+/// [`draw_pixels`] as an image.
+fn draw_frame(
+    ctx: &HeadlessContext,
+    renderer: &mut SceneRenderer,
+    camera: &Camera,
+    config: Option<flint_render::PostProcessConfig>,
+    world: Option<&flint_ecs::FlintWorld>,
+) -> Result<image::RgbaImage> {
+    let pixels = draw_pixels(ctx, renderer, camera, config, world)?;
+    image::RgbaImage::from_raw(ctx.width, ctx.height, pixels)
+        .context("Failed to create image from pixel data")
+}
+
+/// A captured frame drawn again (#1089): the host takes a `Stage`.
+#[path = "render_replay.rs"]
+pub(crate) mod replay_host;
+
+/// Animation's fixed step (#307) where nothing else names one: the player's
+/// frame at 60 Hz.
+const ANIM_DT: f64 = 1.0 / 60.0;
+
+/// `--anim-time` (#307): the scene's animation loaded as the player loads it and
+/// stepped to that time, `step` seconds at a time and landing on it exactly, IK
+/// after every step. `None` without the flag. With `tell`, says what it posed,
+/// or warns that nothing in the scene animates. The animation package makes it
+/// (the `CapturePoses` point, #1621), with the kinds the run's packages
+/// registered (the rig's, the flipbook's); without the package the flag is
+/// refused, naming it.
+fn pose_animation(
+    args: &RenderArgs,
+    models: &model_loader::ModelLoadResult,
+    project: &flint_core::project::Project,
+    world: &mut flint_ecs::FlintWorld,
+    step: f64,
+    tell: bool,
+) -> Result<Option<Box<dyn CapturePose>>> {
+    let Some(seconds) = args.clock.anim_time.map(|s| s.max(0.0)) else {
+        return Ok(None);
+    };
+    let registry = flint_player::packages::registry();
+    let Some(flint_package::CapturePoses(make)) = registry.point::<flint_package::CapturePoses>()
+    else {
+        return Err(super::absent::missing_served("render --anim-time"));
+    };
+    let mut posed = make(models, project, &args.scene, registry);
+    let (steps, rest) = render_plan::steps_within(seconds, step);
+    if steps == 0 && rest == 0.0 {
+        posed.settle(world);
+    }
+    for _ in 0..steps {
+        posed.step(world, step);
+    }
+    if rest > 0.0 {
+        posed.step(world, rest);
+    }
+    if !tell {
+        return Ok(Some(posed));
+    }
+    let report = posed.report(world);
+    let animated = report.animated;
+    if animated.is_empty() {
+        eprintln!(
+            "warning: --anim-time: nothing in this scene animates (no animator, no skinned model)"
+        );
+    } else {
+        say!(
+            "Animation: {} at t = {:.3}s ({} skinned, {} step(s) of {:.6}s)",
+            animated.join(", "),
+            posed.time(),
+            report.skinned,
+            steps + u64::from(rest > 0.0),
+            step
+        );
+    }
+    for name in report.unposed {
+        eprintln!(
+            "warning: --anim-time: {name} has an animator and a skinned model but no \
+             `skeleton` component, so its clip doesn't play (in the player either); \
+             add [entities.{name}.skeleton]"
+        );
+    }
+    Ok(Some(posed))
+}
+
+/// A still that steps no animation: two-bone IK (ADR 0070) poses the
+/// authored chains once, through the rig package (the `StillPose` point,
+/// #1621). A build without it draws the chains as authored.
+fn pose_still(world: &mut flint_ecs::FlintWorld) {
+    if let Some(flint_package::StillPose(pose)) =
+        flint_player::packages::registry().point::<flint_package::StillPose>()
+    {
+        pose(world);
+    }
+}
+
+/// The renderer's share of a capture's scene, the same for the one-renderer
+/// path and every stage (#739): the scene bound (its project and folder,
+/// nothing of a last scene, its `[environment]` levers, its terrain and
+/// grass), with the CLI's levers over them. Returns the ground the
+/// packages' bind made, which a stage's game keeps for its scripts'
+/// `terrain_height`, as the player does (#1731).
+fn bind_capture_scene(
+    args: &RenderArgs,
+    ctx: &HeadlessContext,
+    renderer: &mut SceneRenderer,
+    world: &mut flint_ecs::FlintWorld,
+    scene_file: &flint_scene::SceneFile,
+    binding: &flint_render::SceneBinding,
+    packages: Option<&flint_core::package::InUse>,
+    focus: [f32; 3],
+) -> Option<flint_package::bind::SceneGround> {
+    let binding = binding
+        .clone()
+        .with_environment(scene_file.environment.as_ref());
+    let mut bound = renderer.bind_scene(&ctx.device, &ctx.queue, world, &binding);
+    // The packages' share of the bind (#1615, #1623): the terrain's chunks,
+    // and what grows on its ground (the grass package's, #1742), from the
+    // scene binders and ground growers the run's packages registered
+    let terrain = flint_player::packages::registry().bind_scene(
+        packages,
+        &mut flint_package::bind::BindCtx {
+            gpu: flint_package::assets::Gpu {
+                renderer: &mut *renderer,
+                device: &ctx.device,
+                queue: &ctx.queue,
+            },
+            world,
+            bound: &mut bound,
+            // The capture's camera (#1889): every streamed tile it needs
+            // before the first frame
+            focus: Some(focus),
+        },
+    );
+    if let Some(terrain) = &terrain {
+        let first = terrain.first();
+        match terrain.tiles.len() {
+            1 => say!(
+                "[terrain] Loaded terrain: {}x{} heightmap, {} chunks",
+                first.heightmap.width,
+                first.heightmap.depth,
+                first.chunks
+            ),
+            n => say!(
+                "[terrain] Loaded {n} terrains: {}x{} heightmaps, {} chunks",
+                first.heightmap.width,
+                first.heightmap.depth,
+                terrain.chunks()
+            ),
+        }
+    }
+
+    // CLI overrides win over scene-authored values
+    if let Some(oren) = args.shading.oren_nayar {
+        renderer.set_oren_nayar(oren);
+    }
+    if let Some(strength) = args.shading.sheen_strength {
+        renderer.set_sheen(args.shading.sheen_color.unwrap_or([1.0; 3]), strength);
+    }
+    terrain
+}
+
+/// What [`set_up_capture`] sets beyond the flags.
+struct CaptureSetup<'a> {
+    scene_file: &'a flint_scene::SceneFile,
+    /// The post-processing the capture starts with.
+    config: flint_render::PostProcessConfig,
+    /// Whether the ASCII grid is read back (text, flips, measures, #596).
+    text_capture: bool,
+    /// Whether this is the first renderer of the run, which says what all
+    /// of them would.
+    first: bool,
+}
+
+/// A capture's renderer once its scene's models are in, the same for the
+/// one-renderer path and every stage (#739): the debug views, shadows,
+/// post-processing and the scene's comic panels, the style text read-back,
+/// then render scale and quality over them.
+fn set_up_capture(
+    args: &RenderArgs,
+    ctx: &HeadlessContext,
+    renderer: &mut SceneRenderer,
+    setup: CaptureSetup,
+) -> Result<()> {
+    // A package's view is lines over the frame (`DebugViewRun`), not a
+    // shading mode
+    if let Some(mode) = shading_mode(args) {
+        if setup.first
+            && matches!(mode, DebugMode::StyleMask | DebugMode::StyleEdges)
+            && args.no_postprocess
+        {
+            eprintln!(
+                "warning: --debug-mode {} draws through post-processing, \
+                 which --no-postprocess turns off; the image shows none of it",
+                crate::commands::common_args::debug_mode_name(mode)
+            );
+        }
         renderer.set_debug_mode(mode);
     }
-    if args.wireframe_overlay {
+    if args.debug.wireframe_overlay {
         renderer.set_debug_mode(DebugMode::WireframeOverlay);
     }
-    if args.show_normals {
+    if args.debug.show_normals {
         renderer.toggle_normal_arrows();
     }
-    if args.no_tonemapping {
+    if args.shading.no_tonemapping {
         renderer.set_tonemapping(false);
     }
-    if args.no_shadows {
+    if args.shading.no_shadows {
         renderer.set_shadows(false);
     }
     // The renderer constructs at 2048; only recreate the pass when the flag
     // actually deviates. Historically the flag defaulted to 1024 but the
     // != 1024 guard meant an explicit 1024 was silently ignored — with the
     // texel size now uploaded per-resolution (ADR 0049) the flag is real.
-    if args.shadow_resolution != 2048 {
-        renderer.set_shadow_resolution(&ctx.device, args.shadow_resolution);
+    if args.shading.shadow_resolution != 2048 {
+        renderer.set_shadow_resolution(&ctx.device, args.shading.shadow_resolution);
     }
 
-    // Post-processing configuration
-    {
-        let mut pp_config = if let Some(pp_def) = &scene_file.post_process {
-            flint_player::post_process_config_from_def(pp_def)
-        } else {
-            flint_render::PostProcessConfig::default()
+    renderer.set_post_process_config(setup.config);
+    // The view composer's share of the scene (ADR 0141 section 13): a scene
+    // laid out as comic panels (the panels package's [panels]); its scripts
+    // may cut between layouts as it plays
+    renderer.bind_scene_views(
+        &setup.scene_file.tables,
+        &args.scene,
+        setup.scene_file.post_process.as_ref(),
+    );
+    renderer.set_style_text_capture(setup.text_capture);
+    renderer.ensure_style_resources(&ctx.device);
+    renderer.ensure_fxaa_resources(&ctx.device);
+
+    if let Some(scale) = args.shading.render_scale {
+        renderer.set_render_scale(&ctx.device, scale);
+    }
+    // Quality settings over the flags above: the renderer's own state is the
+    // starting point, so `--quality` names only what it changes.
+    if let Some(quality) = &args.shading.quality {
+        let lod = renderer.lod_settings();
+        let mut q = flint_render::QualitySettings {
+            render_scale: renderer.render_scale(),
+            msaa: renderer.msaa(),
+            shadows: renderer.shadows_enabled(),
+            shadow_resolution: renderer.shadow_resolution(),
+            // FLINT_LOD_SCALE / FLINT_DRAW_DISTANCE_SCALE, as the renderer
+            // started (#1149)
+            lod_scale: lod.lod_scale,
+            draw_distance_scale: lod.draw_distance_scale,
+            // The render features' `<package>.<key>`s (#1783), as built
+            features: renderer.quality().features.clone(),
+            ..Default::default()
         };
-
-        // CLI overrides
-        if args.no_postprocess {
-            pp_config.enabled = false;
+        if let Some(e) = q.apply_str(quality).first() {
+            anyhow::bail!("--quality: {e}");
         }
-        if let Some(intensity) = args.bloom_intensity {
-            pp_config.bloom_intensity = intensity;
-            pp_config.bloom_enabled = true;
+        let applied = renderer.set_quality(&ctx.device, &q);
+        if setup.first {
+            say!("Quality: {}", applied.to_query());
         }
-        if let Some(threshold) = args.bloom_threshold {
-            pp_config.bloom_threshold = threshold;
-        }
-        if let Some(exposure) = args.exposure {
-            pp_config.exposure = exposure;
-        }
-        if let Some(radius) = args.ssao_radius {
-            pp_config.ssao_radius = radius;
-        }
-        if let Some(intensity) = args.ssao_intensity {
-            pp_config.ssao_intensity = intensity;
-            if intensity <= 0.0 {
-                pp_config.ssao_enabled = false;
-            }
-        }
-        if let Some(samples) = args.ssao_samples {
-            pp_config.ssao_samples = samples.clamp(1, 64);
-        }
-        if let Some(density) = args.fog_density {
-            pp_config.fog_density = density;
-            pp_config.fog_enabled = density > 0.0;
-        }
-        if let Some(color) = args.fog_color {
-            pp_config.fog_color = color;
-        }
-        if let Some(falloff) = args.fog_height_falloff {
-            pp_config.fog_height_falloff = falloff;
-            pp_config.fog_height_enabled = true;
-        }
-        if let Some(intensity) = args.dither_intensity {
-            pp_config.dither_intensity = intensity;
-            pp_config.dither_enabled = intensity > 0.0;
-        }
-        if let Some(desaturate) = args.desaturate {
-            pp_config.desaturate = desaturate;
-        }
-        if let Some(strength) = args.dof {
-            pp_config.dof_strength = strength;
-        }
-        if let Some(distance) = args.dof_focus {
-            pp_config.dof_focus_distance = distance;
-        }
-        if let Some(range) = args.dof_range {
-            pp_config.dof_focus_range = range;
-        }
-        if let Some(mode) = args.render_mode {
-            pp_config.render_mode = mode;
-            // A mode with no explicit mix defaults to fully torn through.
-            pp_config.mode_mix = args.mode_mix.unwrap_or(1.0);
-        }
-        if let Some(mix) = args.mode_mix {
-            pp_config.mode_mix = mix;
-        }
-        if let Some(params) = args.mode_params {
-            pp_config.mode_params = params;
-        }
-        if let Some(density) = args.volumetric_density {
-            pp_config.volumetric_density = density;
-            pp_config.volumetric_enabled = density > 0.0;
-        }
-        if let Some(samples) = args.volumetric_samples {
-            pp_config.volumetric_samples = samples;
-        }
-        if let Some(radius) = args.kuwahara_radius {
-            pp_config.kuwahara_radius = radius;
-            pp_config.kuwahara_enabled = true;
-        }
-        if let Some(sharpness) = args.kuwahara_sharpness {
-            pp_config.kuwahara_sharpness = sharpness;
-            pp_config.kuwahara_enabled = true;
-        }
-        if let Some(hardness) = args.kuwahara_hardness {
-            pp_config.kuwahara_hardness = hardness;
-            pp_config.kuwahara_enabled = true;
-        }
-        if let Some(anisotropy) = args.kuwahara_anisotropy {
-            pp_config.kuwahara_anisotropy = anisotropy;
-            pp_config.kuwahara_enabled = true;
-        }
-        if let Some(grain) = args.film_grain {
-            pp_config.film_grain = grain;
-        }
-        if let Some(lift) = args.grade_lift {
-            pp_config.grade_lift = lift;
-        }
-        if let Some(gamma) = args.grade_gamma {
-            pp_config.grade_gamma = gamma;
-        }
-        if let Some(gain) = args.grade_gain {
-            pp_config.grade_gain = gain;
-        }
-        if args.fxaa {
-            pp_config.fxaa_enabled = true;
-        }
-
-        renderer.set_post_process_config(pp_config);
-        renderer.ensure_kuwahara_resources(&ctx.device, &ctx.queue);
-        renderer.ensure_fxaa_resources(&ctx.device);
     }
-
-    // Post time for grain/mode animation. Headless renders leave this 0.0 so
-    // PNG snapshots stay deterministic; --grain-time pins an explicit frame.
-    if let Some(t) = args.grain_time {
-        renderer.ocean_time = t as f64;
-    }
-
-    // Load terrain (if any)
-    load_terrain_for_render(&world, &args.scene, &ctx.device, &ctx.queue, &mut renderer);
-
-    // Set scene_dir for font/texture resolution and viewport params for screen anchoring
-    renderer.scene_dir = Path::new(&args.scene).parent().map(|p| p.to_path_buf());
-    renderer.ortho_height = camera.ortho_height;
-    renderer.aspect_ratio = camera.aspect;
-
-    // Two-bone IK (ADR 0070): pose authored chains before the single frame.
-    flint_animation::IkPass::new().run(&mut world);
-
-    renderer.update_from_world(&world, &ctx.device);
-
-    // Particles (ADR 0068): fixed-step, fixed-seed simulation so a snapshot
-    // at a given --particle-time is reproducible run to run.
-    if let Some(seconds) = args.particle_time {
-        use flint_runtime::RuntimeSystem;
-        let mut particles = flint_particles::ParticleSystem::new();
-        flint_particles::load_particle_effects_from_world(&args.scene, &mut particles);
-        particles
-            .initialize(&mut world)
-            .context("Failed to initialize particles")?;
-        let dirs = flint_particles::texture_search_dirs(&args.scene);
-        flint_render::load_particle_textures(
-            &mut renderer,
-            &ctx.device,
-            &ctx.queue,
-            &particles.sync,
-            &dirs,
-        );
-        particles.simulate_to(&world, seconds.max(0.0), 1.0 / 60.0);
-        particles.pack(Some(camera.position_array()));
-        renderer.update_particles_from(&ctx.device, &ctx.queue, &particles.sync);
-        println!(
-            "Particles: {} alive across {} emitter(s) at t = {:.2}s",
-            particles.sync.total_alive(),
-            particles.sync.emitter_count(),
-            seconds
-        );
-    }
-
-    // Render
-    renderer.render_to(
-        &ctx.device,
-        &ctx.queue,
-        &ctx.depth_view,
-        &camera,
-        &ctx.color_view,
-    );
-
-    // Read back pixels
-    let pixels = pollster::block_on(ctx.read_pixels()).context("Failed to read rendered pixels")?;
-
-    // Encode as PNG
-    let img = image::RgbaImage::from_raw(args.width, args.height, pixels)
-        .context("Failed to create image from pixel data")?;
-    img.save(&args.output)
-        .context(format!("Failed to save image to {}", args.output))?;
-
-    println!(
-        "Rendered {}x{} image to {}",
-        args.width, args.height, args.output
-    );
-
     Ok(())
 }
 
-/// Load terrain from world entities for headless rendering (no physics).
-fn load_terrain_for_render(
-    world: &flint_ecs::FlintWorld,
-    scene_path: &str,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    renderer: &mut SceneRenderer,
-) {
-    use flint_core::Transform;
-    use flint_terrain::{Heightmap, Terrain, TerrainConfig};
+/// A still's post time: `--style-time` (or the older `--grain-time`), else
+/// 0, so PNG snapshots stay deterministic.
+fn still_time(args: &RenderArgs) -> f64 {
+    args.style
+        .style_time
+        .or(args.clock.grain_time)
+        .map_or(0.0, f64::from)
+}
 
-    let scene_dir = Path::new(scene_path)
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
+/// The 2D view a capture lays sprites out in: the camera's orthographic
+/// height and aspect, from the origin.
+fn capture_view_2d(camera: &Camera) -> flint_render::View2d {
+    flint_render::View2d {
+        camera_offset: [0.0, 0.0],
+        ortho_height: camera.ortho_height,
+        aspect_ratio: camera.aspect,
+    }
+}
 
-    for entity in world.all_entities() {
-        let terrain_comp = match world.get_component(entity.id, comp::TERRAIN) {
-            Some(c) => c,
-            None => continue,
+/// `--debug-mode`'s shading mode, when it names one rather than a view.
+fn shading_mode(args: &RenderArgs) -> Option<DebugMode> {
+    match args.debug.debug_mode? {
+        DebugChoice::Shading(mode) => Some(mode),
+        DebugChoice::View(_) => None,
+    }
+}
+
+/// A package's debug view in a capture (#1770, `--debug-mode physics`). No
+/// game runs, so the view is lent a scratch set of the packages' run
+/// resources, with each package's scene read taken before the models load
+/// (a mesh collider names its model before the loader expands it), and
+/// draws from the world as authored once they have. Its lines are the
+/// frame's world lines.
+pub(super) struct DebugViewRun {
+    view: flint_package::debug_view::DebugView,
+    resources: flint_package::Resources,
+    lines: Vec<flint_core::world_line::WorldLine>,
+}
+
+impl DebugViewRun {
+    /// The view `--debug-mode` names, if it names one, with its resources
+    /// read from `world` before its models load.
+    pub(super) fn before_models(
+        args: &RenderArgs,
+        world: &flint_ecs::FlintWorld,
+        packages: Option<&flint_core::package::InUse>,
+    ) -> Option<Self> {
+        let DebugChoice::View(name) = args.debug.debug_mode? else {
+            return None;
         };
-
-        let heightmap_rel = match terrain_comp.get("heightmap").and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => continue,
-        };
-
-        let hm_path = {
-            let p = scene_dir.join(&heightmap_rel);
-            if p.exists() {
-                p
-            } else if let Some(parent) = scene_dir.parent() {
-                let pp = parent.join(&heightmap_rel);
-                if pp.exists() {
-                    pp
-                } else {
-                    p
-                }
-            } else {
-                p
-            }
-        };
-
-        let heightmap = match Heightmap::from_png(&hm_path) {
-            Ok(hm) => hm,
-            Err(e) => {
-                tracing::warn!("[terrain] Failed to load heightmap: {}", e);
-                continue;
-            }
-        };
-
-        let get_f32 = |key: &str, default: f32| -> f32 {
-            terrain_comp.get(key).and_then(toml_f32).unwrap_or(default)
-        };
-
-        let get_i32 = |key: &str, default: i32| -> i32 {
-            terrain_comp
-                .get(key)
-                .and_then(|v| v.as_integer())
-                .map(|i| i as i32)
-                .unwrap_or(default)
-        };
-
-        let get_str = |key: &str| -> String {
-            terrain_comp
-                .get(key)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-
-        let config = TerrainConfig {
-            heightmap_path: heightmap_rel,
-            width: get_f32("width", 256.0),
-            depth: get_f32("depth", 256.0),
-            height_scale: get_f32("height_scale", 50.0),
-            chunk_resolution: get_i32("chunk_resolution", 64) as u32,
-            texture_tile: get_f32("texture_tile", 16.0),
-            splat_map_path: get_str("splat_map"),
-            layer_textures: [
-                get_str("layer0_texture"),
-                get_str("layer1_texture"),
-                get_str("layer2_texture"),
-                get_str("layer3_texture"),
-            ],
-            metallic: get_f32("metallic", 0.0),
-            roughness: get_f32("roughness", 0.85),
-            grass: None,
-        };
-
-        let terrain = Terrain::generate(&heightmap, &config);
-
-        let transform = world
-            .get_component(entity.id, comp::TRANSFORM)
-            .and_then(|t| {
-                let pos = t.get("position").and_then(toml_vec3)?;
-                Some(Transform {
-                    position: Vec3::new(pos[0], pos[1], pos[2]),
-                    ..Default::default()
-                })
-            })
-            .unwrap_or_default();
-
-        renderer.load_terrain(
-            device,
-            queue,
-            &terrain.chunks,
-            &transform,
-            config.texture_tile,
-            config.metallic,
-            config.roughness,
-            &config.splat_map_path,
-            &config.layer_textures,
-            scene_dir,
-        );
-
-        // Load grass if enabled
-        let grass_config = flint_terrain::GrassConfig::from_component(terrain_comp, false);
-
-        if grass_config.enabled {
-            let hm_data = heightmap.clone_heights();
-            let hm_w = heightmap.width;
-            let hm_d = heightmap.depth;
-
-            let splat_path = {
-                let p = scene_dir.join(&config.splat_map_path);
-                if p.exists() {
-                    p
-                } else {
-                    scene_dir
-                        .parent()
-                        .map(|pp| pp.join(&config.splat_map_path))
-                        .filter(|pp| pp.exists())
-                        .unwrap_or(p)
-                }
-            };
-
-            let offset = [
-                transform.position.x,
-                transform.position.y,
-                transform.position.z,
-            ];
-
-            if let Ok(splat_img) = image::open(&splat_path) {
-                let splat_rgba = splat_img.to_rgba8();
-                let (sw, sh) = splat_rgba.dimensions();
-
-                renderer.load_grass(
-                    device,
-                    queue,
-                    &grass_config,
-                    &hm_data,
-                    hm_w,
-                    hm_d,
-                    splat_rgba.as_raw(),
-                    sw,
-                    sh,
-                    offset,
-                    config.width,
-                    config.depth,
-                    config.height_scale,
-                );
-
-                println!(
-                    "[grass] Enabled: density={}, max_dist={}",
-                    grass_config.density, grass_config.max_distance
-                );
-            } else {
-                println!("[grass] Warning: splat map not found at {:?}", splat_path);
-            }
+        let registry = flint_player::packages::registry();
+        let view = *registry.debug_views()?.named(name)?;
+        let mut resources = flint_package::Resources::new();
+        registry.make_resources(&mut resources);
+        for read in registry.scene_reads_in(packages) {
+            read(world, None, &mut resources);
         }
-
-        println!(
-            "[terrain] Loaded terrain: {}x{} heightmap, {} chunks",
-            heightmap.width,
-            heightmap.depth,
-            terrain.chunks.len()
-        );
-        break; // Only one terrain for now
+        Some(Self {
+            view,
+            resources,
+            lines: Vec::new(),
+        })
     }
 
-    // Grass on a mesh ground (ADR 0089), as the player loads it
-    if flint_player::load_scene_grass_ground(world, scene_path, device, queue, renderer) {
-        println!("[grass] Enabled on grass_ground");
+    /// The view's lines, made once from `world` with its models loaded,
+    /// and what it says it drew.
+    pub(super) fn draw(
+        &mut self,
+        world: &mut flint_ecs::FlintWorld,
+        models: &ModelLoadConfig,
+        camera: &Camera,
+    ) -> &[flint_core::world_line::WorldLine] {
+        self.lines.clear();
+        let mut cx = flint_package::debug_view::ViewCx {
+            world,
+            resources: &mut self.resources,
+            live: false,
+            models: Some(models),
+            eye: flint_package::debug_view::ViewEye {
+                position: camera.position_array(),
+                forward: camera.forward_vector(),
+            },
+            out: &mut self.lines,
+        };
+        if let Some(line) = (self.view.draw)(&mut cx) {
+            say!("{line}");
+        }
+        &self.lines
     }
+
+    /// The lines the last [`draw`](Self::draw) made.
+    pub(super) fn lines(&self) -> &[flint_core::world_line::WorldLine] {
+        &self.lines
+    }
+}
+
+/// A still's frame inputs at post time `time` (#739): its grass at rest
+/// whatever the post time, `--pixels-per-point`, and the capture's 2D view;
+/// and the deprecated `--render-mode` (`legacy_render_mode`), lent to the
+/// render features (the ocean package's sea takes its tint, #1741).
+fn still_inputs<'a>(
+    args: &RenderArgs,
+    camera: &Camera,
+    time: f64,
+    mode: Option<&'a flint_render::render_mode::RenderMode>,
+) -> FrameInputs<'a> {
+    let mut inputs = FrameInputs {
+        time,
+        sway_time: Some(0.0),
+        pixels_per_point: args.out.pixels_per_point.unwrap_or(1.0),
+        view_2d: capture_view_2d(camera),
+        ..Default::default()
+    };
+    if let Some(mode) = mode {
+        inputs.features.give(mode);
+    }
+    inputs
 }

@@ -5,20 +5,20 @@
 //! that exists only to serve these handlers.
 
 use super::egui_input::{Held, Routed};
-use super::input_script::{PointerEvent, ScriptEvent};
-use super::PlayerApp;
-#[cfg(feature = "debug-hud")]
-use super::music_guide_panel;
-#[cfg(feature = "debug-hud")]
-use super::timeline_panel;
 use super::input_config::{
     fallback_user_override_path, gamepad_id_to_u32, user_override_save_path,
     write_user_override_file, PendingRebind,
 };
+use super::input_script::{PointerEvent, ScriptEvent};
+use super::PlayerApp;
 use anyhow::Result;
+use flint_runtime::pad::{Axis, EventType};
 use flint_runtime::{Binding, RebindMode};
-use gilrs::EventType;
+#[cfg(target_os = "android")]
+use std::collections::HashMap;
 use std::path::Path;
+#[cfg(target_os = "android")]
+use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -27,9 +27,9 @@ use winit::keyboard::NativeKeyCode;
 use winit::keyboard::{KeyCode, PhysicalKey};
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 use winit::window::CursorGrabMode;
-use winit::window::WindowId;
 #[cfg(target_os = "android")]
-use std::collections::HashMap;
+use winit::window::Window;
+use winit::window::WindowId;
 
 /// Tracks Android device IDs that produce gamepad button keycodes,
 /// assigning each a stable u32 slot for InputState's gamepad API.
@@ -115,13 +115,15 @@ impl PlayerApp {
 
     /// Start capture mode for "press next control to bind" remapping.
     pub fn begin_rebind_capture(&mut self, action: impl Into<String>, mode: RebindMode) {
-        self.pending_rebind = Some(PendingRebind {
+        self.input_layers.pending_rebind = Some(PendingRebind {
             action: action.into(),
             mode,
         });
     }
 
     pub(super) fn poll_gamepad_events(&mut self) {
+        // A script's finished `rumble()`s let go of their effects (#748).
+        self.pad_rumble.update(web_time::Instant::now());
         let mut events = Vec::new();
         if let Some(gilrs) = &mut self.gilrs {
             while let Some(event) = gilrs.next_event() {
@@ -149,10 +151,10 @@ impl PlayerApp {
 
         for event in events {
             let gamepad = gamepad_id_to_u32(event.id);
-            self.real_pad_slots.insert(gamepad);
+            self.focus.real_pad_slots.insert(gamepad);
             // A real pad is ignored while the window is unfocused (ADR 0110),
             // and by a capture, which hears its script's pad alone.
-            let deaf = !self.window_focused || self.capture.is_capture();
+            let deaf = !self.focus.window_focused || self.capture.is_capture();
             if deaf && event.event != EventType::Disconnected {
                 continue;
             }
@@ -162,6 +164,8 @@ impl PlayerApp {
                     if self.try_capture_rebind(Binding::GamepadButton {
                         button: name.clone(),
                         gamepad: flint_runtime::GamepadSelector::Any,
+                        deadzone: 0.0,
+                        curve: flint_runtime::ResponseCurve::LINEAR,
                     }) {
                         continue;
                     }
@@ -178,23 +182,8 @@ impl PlayerApp {
                 }
                 EventType::AxisChanged(axis, value, _) => {
                     let name = format!("{axis:?}");
-                    if self.pending_rebind.is_some() && value.abs() >= 0.45 {
-                        let direction = if value < 0.0 {
-                            Some(flint_runtime::AxisDirection::Negative)
-                        } else {
-                            Some(flint_runtime::AxisDirection::Positive)
-                        };
-                        if self.try_capture_rebind(Binding::GamepadAxis {
-                            axis: name.clone(),
-                            gamepad: flint_runtime::GamepadSelector::Any,
-                            deadzone: 0.15,
-                            scale: 1.0,
-                            invert: false,
-                            threshold: Some(0.35),
-                            direction,
-                        }) {
-                            continue;
-                        }
+                    if self.capture_axis_rebind(&name, value) {
+                        continue;
                     }
                     self.input.process_gamepad_axis(gamepad, name, value);
                 }
@@ -222,8 +211,30 @@ impl PlayerApp {
         }
     }
 
+    /// A pad axis moved during a rebind capture: past 0.45 it binds, the
+    /// whole stick for an `axis2d` action and the axis's side for another
+    /// (#1828). A trigger moved for an axis2d action binds nothing, and the
+    /// capture waits on for a stick.
+    pub(super) fn capture_axis_rebind(&mut self, axis: &str, value: f32) -> bool {
+        let Some(pending) = &self.input_layers.pending_rebind else {
+            return false;
+        };
+        if value.abs() < 0.45 {
+            return false;
+        }
+        let kind = self
+            .input
+            .action_config(&pending.action)
+            .map(|cfg| cfg.kind)
+            .unwrap_or_default();
+        match flint_runtime::captured_axis_binding(kind, axis, value) {
+            Some(binding) => self.try_capture_rebind(binding),
+            None => false,
+        }
+    }
+
     fn try_capture_rebind(&mut self, binding: Binding) -> bool {
-        let Some(pending) = self.pending_rebind.take() else {
+        let Some(pending) = self.input_layers.pending_rebind.take() else {
             return false;
         };
 
@@ -236,12 +247,13 @@ impl PlayerApp {
         }
 
         if let Some(action_cfg) = self.input.action_config(&pending.action) {
-            self.user_override_config
+            self.input_layers
+                .user_override
                 .actions
                 .insert(pending.action.clone(), action_cfg);
         }
-        if self.user_override_config.game_id.trim().is_empty() {
-            self.user_override_config.game_id = self.input.config().game_id.clone();
+        if self.input_layers.user_override.game_id.trim().is_empty() {
+            self.input_layers.user_override.game_id = self.input.config().game_id.clone();
         }
 
         if let Err(e) = self.persist_user_overrides() {
@@ -252,19 +264,23 @@ impl PlayerApp {
     }
 
     fn persist_user_overrides(&mut self) -> Result<()> {
-        let Some(paths) = &mut self.input_config_paths else {
+        let Some(paths) = &mut self.input_layers.config_paths else {
             return Ok(());
         };
 
-        let scene_path = Path::new(&self.scene_path);
+        let scene_path = Path::new(&self.core.scene_path);
         let game_id = &self.input.config().game_id;
-        let mut target =
-            user_override_save_path(scene_path, game_id, paths.user_override.as_deref());
+        let mut target = user_override_save_path(
+            &self.core.project,
+            scene_path,
+            game_id,
+            paths.user_override.as_deref(),
+        );
 
-        if let Err(err) = write_user_override_file(&target, &self.user_override_config) {
-            let fallback = fallback_user_override_path(scene_path, game_id);
+        if let Err(err) = write_user_override_file(&target, &self.input_layers.user_override) {
+            let fallback = fallback_user_override_path(&self.core.project, scene_path, game_id);
             if fallback != target {
-                write_user_override_file(&fallback, &self.user_override_config)?;
+                write_user_override_file(&fallback, &self.input_layers.user_override)?;
                 target = fallback;
             } else {
                 return Err(err);
@@ -298,12 +314,15 @@ impl PlayerApp {
                 window.set_cursor_visible(false);
             }
         }
-        self.cursor_captured = true;
+        self.focus.cursor_captured = true;
         self.centre_the_cursor();
         // egui stops hearing the pointer, so it mustn't think it's still
         // hovering whatever it was over.
-        if let Some(egui_winit) = &mut self.egui_winit {
-            egui_winit.egui_input_mut().events.push(egui::Event::PointerGone);
+        if let Some(egui_winit) = &mut self.hud.egui_winit {
+            egui_winit
+                .egui_input_mut()
+                .events
+                .push(egui::Event::PointerGone);
         }
     }
 
@@ -323,19 +342,17 @@ impl PlayerApp {
                 // The cursor comes back where it read while captured, so
                 // nothing jumps under it.
                 let (w, h) = self.input.screen_size();
-                let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(
-                    w / 2.0,
-                    h / 2.0,
-                ));
+                let _ =
+                    window.set_cursor_position(winit::dpi::PhysicalPosition::new(w / 2.0, h / 2.0));
             }
         }
-        self.cursor_captured = false;
+        self.focus.cursor_captured = false;
     }
 
     /// Whether the cursor is captured now (ADR 0110). A script's request
     /// takes effect at the end of the frame it's made in.
     pub fn is_cursor_captured(&self) -> bool {
-        self.cursor_captured
+        self.focus.cursor_captured
     }
 
     /// Put the cursor `InputState` reports at the window centre, without a
@@ -356,7 +373,7 @@ impl PlayerApp {
     /// ADR 0073): keys, pads and raw mouse motion stay out of the game. Only
     /// a `TextEdit` counts, not any focused widget (ADR 0110's amendment).
     pub(super) fn text_has_focus(&self) -> bool {
-        self.egui_sees_input() && super::egui_input::text_field_focused(&self.egui_ctx)
+        self.egui_sees_input() && super::egui_input::text_field_focused(&self.hud.egui_ctx)
     }
 
     /// Hold the pads while a text field has focus (ADR 0110). Called at the
@@ -371,9 +388,9 @@ impl PlayerApp {
     /// read again where they stand. Buttons need a fresh press. The input
     /// script's pad is left alone: captures run unfocused.
     pub(super) fn window_focus_changed(&mut self, focused: bool) {
-        self.window_focused = focused;
+        self.focus.window_focused = focused;
         if !focused {
-            for slot in self.real_pad_slots.iter().copied() {
+            for slot in self.focus.real_pad_slots.iter().copied() {
                 self.input.clear_gamepad(slot);
             }
         }
@@ -387,7 +404,7 @@ impl PlayerApp {
         }
         for (id, pad) in gilrs.gamepads() {
             let slot = gamepad_id_to_u32(id);
-            self.real_pad_slots.insert(slot);
+            self.focus.real_pad_slots.insert(slot);
             for axis in STICKS {
                 let value = pad.value(axis);
                 if value != 0.0 {
@@ -399,16 +416,46 @@ impl PlayerApp {
     }
 }
 
+/// What a real Escape press does (#639). Without a binding it lets go of a
+/// captured cursor, or else closes the window. A game whose input config
+/// binds Escape gets the press as any other key: the cursor still lets go,
+/// so a pause menu it opens can be clicked, but the window stays open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Escape {
+    pub release_cursor: bool,
+    pub exit: bool,
+    pub to_game: bool,
+}
+
+impl Escape {
+    pub(crate) fn decide(cursor_captured: bool, game_binds_escape: bool) -> Self {
+        Self {
+            release_cursor: cursor_captured,
+            exit: !cursor_captured && !game_binds_escape,
+            to_game: game_binds_escape,
+        }
+    }
+}
+
+/// Whether a left click catches the cursor for mouse look: in a scene whose
+/// player looks with the mouse (`PlayerView::mouse_look`), while the cursor
+/// is free and the game state runs physics. A pause menu's state stops physics (`menu::toggle_pause` pushes
+/// `paused`), and then a click is the menu's: catching the cursor there
+/// would hide the pointer over the buttons it was meant for (#1228).
+pub(crate) fn click_captures(cursor_captured: bool, mouse_look: bool, physics_runs: bool) -> bool {
+    !cursor_captured && mouse_look && physics_runs
+}
+
 /// The axes read again when the window regains focus.
-const STICKS: [gilrs::Axis; 8] = [
-    gilrs::Axis::LeftStickX,
-    gilrs::Axis::LeftStickY,
-    gilrs::Axis::LeftZ,
-    gilrs::Axis::RightStickX,
-    gilrs::Axis::RightStickY,
-    gilrs::Axis::RightZ,
-    gilrs::Axis::DPadX,
-    gilrs::Axis::DPadY,
+const STICKS: [Axis; 8] = [
+    Axis::LeftStickX,
+    Axis::LeftStickY,
+    Axis::LeftZ,
+    Axis::RightStickX,
+    Axis::RightStickY,
+    Axis::RightZ,
+    Axis::DPadX,
+    Axis::DPadY,
 ];
 
 impl ApplicationHandler for PlayerApp {
@@ -416,9 +463,22 @@ impl ApplicationHandler for PlayerApp {
         // No window yet means first launch. (On the web the window exists
         // while the device is still on its way; don't start twice.)
         if self.window.is_none() && self.render_context.is_none() {
+            // A game's own binary that lacks a package its project lists
+            // stops here, naming `flint build`, as `flint-player` does in
+            // `prepare` (#1532)
+            if !self.hold_packages_to_the_build() {
+                event_loop.exit();
+                return;
+            }
+            // Hot reload's polls are answered by a watcher thread from here
+            // on, so none of them waits on the disk in a frame (#633); a
+            // no-op after `--no-hot-reload` (`file_watch::disable`)
+            flint_core::file_watch::start();
+            self.window_resumed();
             // First launch — full initialization
             if let Err(e) = self.initialize(event_loop) {
                 tracing::error!("Failed to initialize player: {e:#}");
+                self.outcome.init_error = Some(format!("{e:#}"));
                 event_loop.exit();
             }
         } else {
@@ -444,7 +504,11 @@ impl ApplicationHandler for PlayerApp {
                             self.input
                                 .set_screen_size(size.width as f64, size.height as f64);
                         }
-                        self.cursor_captured = true;
+                        // The renderer kept its quality settings through the
+                        // suspend; apply them over the resized chain
+                        // (FlintKart#55).
+                        self.reapply_quality();
+                        self.focus.cursor_captured = true;
                     }
                     Err(e) => {
                         tracing::error!("Failed to recreate window on resume: {e}");
@@ -509,11 +573,21 @@ impl ApplicationHandler for PlayerApp {
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
-                self.handle_mouse_input(state, button);
+                if !self.subsystems_take_input(super::subsystem::click_of(state, button)) {
+                    self.handle_mouse_input(state, button);
+                }
             }
 
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.process_mouse_move(position.x, position.y);
+            }
+
+            // An input method's finished text, for a UI document's
+            // text_input (#1229)
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                if let Some(edit) = flint_runtime::TextEdit::typed(&text) {
+                    self.input.process_text_edit(edit);
+                }
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
@@ -535,9 +609,12 @@ impl ApplicationHandler for PlayerApp {
                 self.render();
                 #[cfg(target_arch = "wasm32")]
                 self.web_frame_end();
-                // The frame's end, for the profiler (ADR 0109).
-                profiling::finish_frame!();
-                if self.music_exit_requested || self.exit_requested {
+                // The frame's end, for both profilers (ADRs 0109, 0128).
+                flint_core::profile::finish_frame();
+                // The recorder's saves due by now (#1097): the frame just
+                // ended is whole, with no scope open on this thread
+                self.trace_frame_end();
+                if self.outcome.exit_requested {
                     event_loop.exit();
                 }
             }
@@ -561,8 +638,8 @@ impl ApplicationHandler for PlayerApp {
         // Raw motion flows while the cursor is captured, the window has
         // focus and no text field has the keyboard (ADR 0110), and never
         // into a capture (`look` is the script's).
-        if !self.cursor_captured
-            || !self.window_focused
+        if !self.focus.cursor_captured
+            || !self.focus.window_focused
             || self.text_has_focus()
             || self.capture.is_capture()
         {
@@ -590,10 +667,22 @@ impl ApplicationHandler for PlayerApp {
     /// Every exit path (close button, Escape, --exit-after, script-requested,
     /// init failure) funnels through here: last chance to write the store.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // A frame capture still on its way is written before the run ends
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_frame_captures();
+        // A recording's last frames and its ffconcat, a capture line's reply (#583)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_frame_grabs();
+        // A stepped run's mix, kept for `--sound-out` (#2067)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.write_sound_out();
+        // `--trace FILE`, and any trace still on its way (#1097)
+        self.finish_traces();
+        // A load that never reached a frame says how far it got (#1092)
+        self.finish_load_reports();
         self.flush_persistent_store(true, "exit");
     }
 }
-
 
 // window_event's per-arm handlers (Stage 2 of the player_app decomposition):
 // each is the former match-arm body, extracted verbatim. A `return` in a
@@ -601,30 +690,27 @@ impl ApplicationHandler for PlayerApp {
 // follows the match in window_event.
 impl PlayerApp {
     pub(super) fn handle_resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
-            if let Some(context) = &mut self.render_context {
-                context.resize(new_size);
-                self.camera.aspect = context.aspect_ratio();
-                // Resize post-processing HDR buffer and bloom chain
-                if let Some(renderer) = &mut self.scene_renderer {
-                    renderer.resize_postprocess(
-                        &context.device,
-                        new_size.width,
-                        new_size.height,
-                    );
-                }
+        if let Some(context) = &mut self.render_context {
+            context.resize(new_size);
+            self.camera.aspect = context.aspect_ratio();
+            // Resize post-processing HDR buffer and bloom chain
+            if let Some(renderer) = &mut self.scene_renderer {
+                renderer.resize_postprocess(&context.device, new_size.width, new_size.height);
             }
-            self.input
-                .set_screen_size(new_size.width as f64, new_size.height as f64);
-            #[cfg(target_arch = "wasm32")]
-            self.measure_touch_scale(new_size);
-            if self.cursor_captured {
-                self.centre_the_cursor();
-            }
+        }
+        self.input
+            .set_screen_size(new_size.width as f64, new_size.height as f64);
+        #[cfg(target_arch = "wasm32")]
+        self.measure_touch_scale(new_size);
+        if self.focus.cursor_captured {
+            self.centre_the_cursor();
+        }
     }
 
     /// Pace the clock to the window's monitor when frames wait for vblank
     /// (#406 in The Capitol). On start, and again when the window moves, since
-    /// another monitor can have another refresh. `FLINT_PACING=0` turns it off.
+    /// another monitor can have another refresh. `--no-pacing` (or its alias
+    /// `FLINT_PACING=0`) turns it off (#1149).
     pub(super) fn update_vsync_pacing(&mut self) {
         // On the web the frame-rate pacer sets the period (#140).
         if self.frame_pacer.is_some() {
@@ -634,18 +720,23 @@ impl PlayerApp {
             .render_context
             .as_ref()
             .is_some_and(|c| c.presents_on_vblank());
-        let disabled = std::env::var("FLINT_PACING").is_ok_and(|v| v == "0");
+        let disabled = !crate::present_args::pacing(&self.launch);
         let period = (on_vblank && !disabled)
-            .then(|| self.window.as_ref()?.current_monitor()?.refresh_rate_millihertz())
+            .then(|| {
+                self.window
+                    .as_ref()?
+                    .current_monitor()?
+                    .refresh_rate_millihertz()
+            })
             .flatten()
             .filter(|&mhz| mhz > 0)
             .map(|mhz| 1000.0 / mhz as f64);
-        if period != self.clock.vsync_period() {
+        if period != self.core.clock.vsync_period() {
             tracing::info!(
                 "frame pacing: {}",
                 period.map_or("off".to_string(), |p| format!("{:.2} Hz", 1.0 / p))
             );
-            self.clock.set_vsync_period(period);
+            self.core.clock.set_vsync_period(period);
         }
     }
 
@@ -655,191 +746,114 @@ impl PlayerApp {
         device_id: winit::event::DeviceId,
         event: winit::event::KeyEvent,
     ) {
-            // Suppress unused variable warning on non-Android platforms
-            let _ = &device_id;
-            #[cfg(target_arch = "wasm32")]
-            let _ = &event_loop;
+        // Suppress unused variable warning on non-Android platforms
+        let _ = &device_id;
+        #[cfg(target_arch = "wasm32")]
+        let _ = &event_loop;
 
-            if let PhysicalKey::Code(key_code) = event.physical_key {
-                match event.state {
-                    ElementState::Pressed => {
-                        // Handle escape to toggle cursor capture
-                        if key_code == KeyCode::Escape {
-                            if self.cursor_captured {
-                                self.release_cursor();
-                            } else {
-                                // A page has nowhere to exit to.
-                                #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
-                                event_loop.exit();
-                            }
+        if let PhysicalKey::Code(key_code) = event.physical_key {
+            match event.state {
+                ElementState::Pressed => {
+                    // Handle escape to toggle cursor capture, once it
+                    // has let go of any tree picked in the world (#248).
+                    // A game that binds Escape gets it (#639): the
+                    // cursor still lets go, but the window stays open
+                    // (Alt+F4 and the close button still close it).
+                    if key_code == KeyCode::Escape {
+                        if self.subsystems_take_input(super::subsystem::PlayerInput::Escape) {
                             return;
                         }
+                        let escape = Escape::decide(
+                            self.focus.cursor_captured,
+                            self.input.config().binds_key(KeyCode::Escape),
+                        );
+                        if escape.release_cursor {
+                            self.release_cursor();
+                        }
+                        if escape.exit {
+                            // A page has nowhere to exit to.
+                            #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+                            event_loop.exit();
+                        }
+                        if !escape.to_game {
+                            return;
+                        }
+                    }
 
-                        // Debug keys, shared with `--input-script` (H9)
-                        self.handle_debug_key(key_code);
+                    // Debug keys, shared with `--input-script` (H9): one the
+                    // table takes is its alone, repeats and release too (#717)
+                    if self.focus.debug_keys_held.contains(&key_code) {
+                        return;
+                    }
+                    if self.handle_debug_key(key_code) {
+                        self.focus.debug_keys_held.insert(key_code);
+                        return;
+                    }
 
-                        self.input.process_key_down(key_code);
+                    // What it typed, repeats too, for a UI document's
+                    // text_input (#1229); the web's keys come this way too
+                    let typed = flint_runtime::TextEdit::of_key(key_code, event.text.as_deref());
+                    if let Some(edit) = typed {
+                        self.input.process_text_edit(edit);
+                    }
+                    self.input.process_key_down(key_code);
 
-                        // On Android, DPad maps to ArrowKeys — also fire gamepad
-                        // button events so configs with gamepad DPad bindings work.
-                        #[cfg(target_os = "android")]
-                        {
-                            let dpad_button = match key_code {
-                                KeyCode::ArrowUp => Some("DPadUp"),
-                                KeyCode::ArrowDown => Some("DPadDown"),
-                                KeyCode::ArrowLeft => Some("DPadLeft"),
-                                KeyCode::ArrowRight => Some("DPadRight"),
-                                _ => None,
-                            };
-                            if let Some(btn) = dpad_button {
-                                let slot = self.android_gamepad.register_device(device_id);
-                                self.input.process_gamepad_button_down(slot, btn);
+                    // On Android, DPad maps to ArrowKeys — also fire gamepad
+                    // button events so configs with gamepad DPad bindings work.
+                    #[cfg(target_os = "android")]
+                    {
+                        let dpad_button = match key_code {
+                            KeyCode::ArrowUp => Some("DPadUp"),
+                            KeyCode::ArrowDown => Some("DPadDown"),
+                            KeyCode::ArrowLeft => Some("DPadLeft"),
+                            KeyCode::ArrowRight => Some("DPadRight"),
+                            _ => None,
+                        };
+                        if let Some(btn) = dpad_button {
+                            let slot = self.android_gamepad.register_device(device_id);
+                            self.input.process_gamepad_button_down(slot, btn);
+                        }
+                    }
+                }
+                ElementState::Released => {
+                    if self.focus.debug_keys_held.remove(&key_code) {
+                        return;
+                    }
+                    self.input.process_key_up(key_code);
+
+                    #[cfg(target_os = "android")]
+                    {
+                        let dpad_button = match key_code {
+                            KeyCode::ArrowUp => Some("DPadUp"),
+                            KeyCode::ArrowDown => Some("DPadDown"),
+                            KeyCode::ArrowLeft => Some("DPadLeft"),
+                            KeyCode::ArrowRight => Some("DPadRight"),
+                            _ => None,
+                        };
+                        if let Some(btn) = dpad_button {
+                            if let Some(slot) = self.android_gamepad.slot_for(device_id) {
+                                self.input.process_gamepad_button_up(slot, btn);
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Android: intercept gamepad buttons delivered as unidentified native keycodes
+        #[cfg(target_os = "android")]
+        if let PhysicalKey::Unidentified(NativeKeyCode::Android(keycode)) = event.physical_key {
+            if let Some(button_name) = Self::android_keycode_to_gamepad_button(keycode) {
+                let slot = self.android_gamepad.register_device(device_id);
+                match event.state {
+                    ElementState::Pressed => {
+                        self.input.process_gamepad_button_down(slot, button_name);
                     }
                     ElementState::Released => {
-                        self.input.process_key_up(key_code);
-
-                        #[cfg(target_os = "android")]
-                        {
-                            let dpad_button = match key_code {
-                                KeyCode::ArrowUp => Some("DPadUp"),
-                                KeyCode::ArrowDown => Some("DPadDown"),
-                                KeyCode::ArrowLeft => Some("DPadLeft"),
-                                KeyCode::ArrowRight => Some("DPadRight"),
-                                _ => None,
-                            };
-                            if let Some(btn) = dpad_button {
-                                if let Some(slot) = self.android_gamepad.slot_for(device_id) {
-                                    self.input.process_gamepad_button_up(slot, btn);
-                                }
-                            }
-                        }
+                        self.input.process_gamepad_button_up(slot, button_name);
                     }
                 }
             }
-
-            // Android: intercept gamepad buttons delivered as unidentified native keycodes
-            #[cfg(target_os = "android")]
-            if let PhysicalKey::Unidentified(NativeKeyCode::Android(keycode)) =
-                event.physical_key
-            {
-                if let Some(button_name) = Self::android_keycode_to_gamepad_button(keycode) {
-                    let slot = self.android_gamepad.register_device(device_id);
-                    match event.state {
-                        ElementState::Pressed => {
-                            self.input.process_gamepad_button_down(slot, button_name);
-                        }
-                        ElementState::Released => {
-                            self.input.process_gamepad_button_up(slot, button_name);
-                        }
-                    }
-                }
-            }
-    }
-
-    /// The player's debug keys: F2 stats overlay, F3/F4 panels, the music
-    /// guide and timeline, F9 force-fail, F11 fullscreen. Called for a real
-    /// key press and for one the input script presses, so a capture can
-    /// open the overlay (H9). Escape stays window-only: it exits.
-    pub(super) fn handle_debug_key(&mut self, key_code: KeyCode) {
-        match key_code {
-            KeyCode::F2 => {
-                self.show_stats = !self.show_stats;
-            }
-            #[cfg(feature = "debug-hud")]
-            KeyCode::F3 => {
-                // Toggle the scene-component debug panels
-                // (grass, ocean, ...). The Rendering &
-                // Effects panel is excluded — it has its
-                // own key (F4) and would otherwise flip
-                // out of phase with it.
-                let scene_panels: Vec<usize> = self
-                    .debug_panels
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        p.name() != flint_debug_ui::RENDER_DEBUG_PANEL
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if scene_panels.is_empty() {
-                    tracing::info!("No debug panels in current scene");
-                } else {
-                    // Toggle the panels, then adjust cursor outside the borrow
-                    for i in scene_panels {
-                        self.debug_panels[i].toggle();
-                    }
-                    // Cursor follows ALL panels (incl. the
-                    // render panel, which F3 leaves alone).
-                    let any_open =
-                        self.debug_panels.iter().any(|p| p.is_open());
-                    if any_open {
-                        self.release_cursor();
-                    } else if self.physics.has_player_entity() {
-                        self.capture_cursor();
-                    }
-                }
-            }
-            // Music Guide overlay (ADR 0035): the Phase 4
-            // debug-surface key — all F-keys are taken.
-            #[cfg(feature = "debug-hud")]
-            KeyCode::Backquote => {
-                self.toggle_named_panel(
-                    music_guide_panel::MUSIC_GUIDE_PANEL,
-                    "no music session running — nothing to guide",
-                );
-            }
-            // Manifest Map timeline strip: Backslash
-            // (unbound elsewhere; Backquote is the guide's).
-            #[cfg(feature = "debug-hud")]
-            KeyCode::Backslash => {
-                self.toggle_named_panel(
-                    timeline_panel::MANIFEST_MAP_PANEL,
-                    "no music session running — nothing to map",
-                );
-            }
-            // Debug force-fail: trigger the full
-            // reintegration (rewind → seam → reassembly)
-            // without having to play to a fail — seam
-            // iteration must not depend on first clearing
-            // the arming threshold (ADR 0064 follow-up).
-            #[cfg(feature = "debug-hud")]
-            KeyCode::F9 => {
-                if let Some(ms) = self.music_session.as_mut() {
-                    ms.debug_force_fail();
-                    println!(
-                        "[music] DEBUG: full-fail forced — rewind incoming"
-                    );
-                } else {
-                    println!(
-                        "[music] no music session running — nothing to fail"
-                    );
-                }
-            }
-            // Rendering & Effects menu (ADR 0053): the
-            // one home for every render/post debug
-            // control the old F1/F4-F10/F12 keys used to
-            // flip blindly, plus their non-binary params.
-            #[cfg(feature = "debug-hud")]
-            KeyCode::F4 => {
-                self.toggle_named_panel(
-                    flint_debug_ui::RENDER_DEBUG_PANEL,
-                    "no renderer active — nothing to tune",
-                );
-            }
-            KeyCode::F11 => {
-                if let Some(window) = &self.window {
-                    if window.fullscreen().is_some() {
-                        window.set_fullscreen(None);
-                    } else {
-                        window.set_fullscreen(Some(
-                            winit::window::Fullscreen::Borderless(None),
-                        ));
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -847,11 +861,11 @@ impl PlayerApp {
     /// and scripts see it.
     fn taken_before_the_game(&mut self, event: &WindowEvent) -> bool {
         if let WindowEvent::ModifiersChanged(modifiers) = event {
-            self.key_modifiers = modifiers.state();
+            self.focus.key_modifiers = modifiers.state();
         }
         // A captured cursor's moves reach no one, real or scripted: it reads
         // as the window centre (ADR 0110).
-        if self.cursor_captured && matches!(event, WindowEvent::CursorMoved { .. }) {
+        if self.focus.cursor_captured && matches!(event, WindowEvent::CursorMoved { .. }) {
             return true;
         }
         // The on-screen touch controls sit above egui and the extensions:
@@ -869,13 +883,14 @@ impl PlayerApp {
         // Input egui wants stops here (see egui_input for the rules). A
         // captured cursor's buttons and wheel skip egui, but for the release
         // of a press egui took before the capture (ADR 0110).
-        let skip_egui = self.cursor_captured && self.egui_input.skips_captured(event);
+        let skip_egui = self.focus.cursor_captured && self.hud.egui_input.skips_captured(event);
         if self.egui_sees_input() && !skip_egui {
-            if let (Some(egui_winit), Some(window)) = (&mut self.egui_winit, &self.window) {
+            if let (Some(egui_winit), Some(window)) = (&mut self.hud.egui_winit, &self.window) {
                 let response = egui_winit.on_window_event(window, event);
-                let wants_keyboard = super::egui_input::text_field_focused(&self.egui_ctx);
+                let wants_keyboard = super::egui_input::text_field_focused(&self.hud.egui_ctx);
                 let routed = super::egui_input::classify(event);
                 if self
+                    .hud
                     .egui_input
                     .consumes(routed, response.consumed, wants_keyboard)
                 {
@@ -886,17 +901,17 @@ impl PlayerApp {
 
         // Game extensions next; they may consume input but never lifecycle
         // events (see PlayerExtension::on_window_event and on_key).
-        crate::extension::dispatch_window_event(&mut self.extensions, event, self.key_modifiers)
+        crate::extension::dispatch_window_event(
+            &mut self.extensions,
+            event,
+            self.focus.key_modifiers,
+        )
     }
 
     /// Whether egui sees input before the game: whenever it can have
     /// interactive UI on screen, an open debug panel or an extension's ui().
     fn egui_sees_input(&self) -> bool {
-        #[cfg(feature = "debug-hud")]
-        let any_panel_open = self.debug_panels.iter().any(|p| p.is_open());
-        #[cfg(not(feature = "debug-hud"))]
-        let any_panel_open = false;
-        any_panel_open || !self.extensions.is_empty()
+        self.panels_open() > 0 || !self.extensions.is_empty()
     }
 
     /// An event from `--input-script`, routed as a real device's would be.
@@ -927,13 +942,25 @@ impl PlayerApp {
                 }
             }
             ScriptEvent::Look(dx, dy) => {
-                if self.cursor_captured && !self.text_has_focus() {
+                if self.focus.cursor_captured && !self.text_has_focus() {
                     self.input.process_mouse_raw_delta(dx, dy);
                 }
             }
+            ScriptEvent::Capture(at) => {
+                self.ask_frame_capture(super::frame_capture::Trigger::Script(at), "capture");
+            }
+            // Written from the next frame drawn (#1191)
+            ScriptEvent::Screenshot(path, at) => self.capture.scripted.push((path, at)),
             ScriptEvent::Text(text) => {
+                // A UI document's text_input types it too, unless an egui
+                // field has the keyboard (#1229)
+                if !self.text_has_focus() {
+                    if let Some(edit) = flint_runtime::TextEdit::typed(&text) {
+                        self.input.process_text_edit(edit);
+                    }
+                }
                 if self.egui_sees_input() {
-                    if let Some(egui_winit) = &mut self.egui_winit {
+                    if let Some(egui_winit) = &mut self.hud.egui_winit {
                         egui_winit
                             .egui_input_mut()
                             .events
@@ -953,9 +980,12 @@ impl PlayerApp {
     fn scripted_key(&mut self, key: KeyCode, state: ElementState) {
         let pressed = state == ElementState::Pressed;
         if self.egui_sees_input() {
-            if let Some(egui_winit) = &mut self.egui_winit {
+            // RawInput lost its modifiers in egui 0.36; egui's own copy is
+            // last frame's, which is what the old field held too
+            let modifiers = self.hud.egui_ctx.input(|i| i.modifiers);
+            if let Some(egui_winit) = &mut self.hud.egui_winit {
                 let raw = egui_winit.egui_input_mut();
-                let events = super::egui_input::scripted_key_events(key, pressed, raw.modifiers);
+                let events = super::egui_input::scripted_key_events(key, pressed, modifiers);
                 raw.events.extend(events);
             }
             let held = Held::Key(PhysicalKey::Code(key));
@@ -964,30 +994,46 @@ impl PlayerApp {
             } else {
                 Routed::Release(held)
             };
-            let wants_keyboard = super::egui_input::text_field_focused(&self.egui_ctx);
-            if self.egui_input.consumes(routed, false, wants_keyboard) {
+            let wants_keyboard = super::egui_input::text_field_focused(&self.hud.egui_ctx);
+            if self.hud.egui_input.consumes(routed, false, wants_keyboard) {
                 return;
             }
         }
         let mut buf = [0; 4];
-        let character = super::egui_input::typed_char(key, self.key_modifiers.shift_key())
+        let character = super::egui_input::typed_char(key, self.focus.key_modifiers.shift_key())
             .map(|c| &*c.encode_utf8(&mut buf));
         let input = crate::extension::KeyInput {
             key,
             state,
             repeat: false,
             character,
-            modifiers: self.key_modifiers,
+            modifiers: self.focus.key_modifiers,
             scripted: true,
         };
         if crate::extension::dispatch_key(&mut self.extensions, &input) {
             return;
         }
-        // As a real key, through the debug keys (H9), but Esc doesn't quit.
+        // As a real key, through the debug keys (H9), but Esc doesn't quit:
+        // it lets go of a picked prop first, as a real one does (#248), and
+        // a debug key's press and release stay from the game (#717).
         if pressed {
-            self.handle_debug_key(key);
+            if key == KeyCode::Escape
+                && self.subsystems_take_input(super::subsystem::PlayerInput::Escape)
+            {
+                return;
+            }
+            if self.focus.debug_keys_held.contains(&key) {
+                return;
+            }
+            if self.handle_debug_key(key) {
+                self.focus.debug_keys_held.insert(key);
+                return;
+            }
+            if let Some(edit) = flint_runtime::TextEdit::of_key(key, character) {
+                self.input.process_text_edit(edit);
+            }
             self.input.process_key_down(key);
-        } else {
+        } else if !self.focus.debug_keys_held.remove(&key) {
             self.input.process_key_up(key);
         }
     }
@@ -1001,7 +1047,9 @@ impl PlayerApp {
         }
         match event {
             WindowEvent::MouseInput { state, button, .. } => {
-                self.handle_mouse_input(state, button);
+                if !self.subsystems_take_input(super::subsystem::click_of(state, button)) {
+                    self.handle_mouse_input(state, button);
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.process_mouse_move(position.x, position.y);
@@ -1014,65 +1062,53 @@ impl PlayerApp {
         }
     }
 
-    fn handle_mouse_input(&mut self, state: ElementState, button: MouseButton) {
-            // Mouse button state always reaches InputState so scripts can
-            // read it (`is_mouse_pressed`, menus, screen-space UI) and the
-            // mouse-as-touch emulation keeps working. FPS scenes (a player
-            // entity exists) additionally treat the first left click as
-            // click-to-capture, which hides the cursor for mouse-look.
-            if let Some(btn) = match button {
-                MouseButton::Left => Some(0),
-                MouseButton::Right => Some(1),
-                MouseButton::Middle => Some(2),
-                _ => None,
-            } {
-                match state {
-                    ElementState::Pressed => self.input.process_mouse_button_down(btn),
-                    ElementState::Released => self.input.process_mouse_button_up(btn),
-                }
+    pub(super) fn handle_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        // Mouse button state always reaches InputState so scripts can
+        // read it (`is_mouse_pressed`, menus, screen-space UI) and the
+        // mouse-as-touch emulation keeps working. FPS scenes (a player
+        // entity exists) additionally treat the first left click as
+        // click-to-capture, which hides the cursor for mouse-look.
+        if let Some(btn) = match button {
+            MouseButton::Left => Some(0),
+            MouseButton::Right => Some(1),
+            MouseButton::Middle => Some(2),
+            _ => None,
+        } {
+            match state {
+                ElementState::Pressed => self.input.process_mouse_button_down(btn),
+                ElementState::Released => self.input.process_mouse_button_up(btn),
             }
+        }
 
-            if !self.cursor_captured
-                && self.physics.has_player_entity()
-                && state == ElementState::Pressed
-                && button == MouseButton::Left
-            {
-                #[cfg(feature = "debug-hud")]
-                let panel_open = self.debug_panels.iter().any(|p| p.is_open());
-                #[cfg(not(feature = "debug-hud"))]
-                let panel_open = false;
-                if !panel_open {
-                    self.capture_cursor();
-                }
-            }
+        let physics_runs = self
+            .core
+            .state_machine
+            .active_config()
+            .runs(flint_runtime::state::PHYSICS);
+        if click_captures(
+            self.focus.cursor_captured,
+            self.core.player_view().mouse_look,
+            physics_runs,
+        ) && state == ElementState::Pressed
+            && button == MouseButton::Left
+            && self.panels_open() == 0
+        {
+            self.capture_cursor();
+        }
     }
 
     fn handle_touch(&mut self, touch: winit::event::Touch) {
-            // Android: joystick MotionEvents arrive as Touch with axis values
-            // in [-1, 1]. Route these to gamepad axis input instead of touch.
-            #[cfg(target_os = "android")]
-            {
-                let x = touch.location.x;
-                let y = touch.location.y;
+        // Android: joystick MotionEvents arrive as Touch with axis values
+        // in [-1, 1]. Route these to gamepad axis input instead of touch.
+        #[cfg(target_os = "android")]
+        {
+            let x = touch.location.x;
+            let y = touch.location.y;
 
-                // If this device was already identified as a gamepad via button
-                // presses, treat its touch events as stick axis data.
-                if self.android_gamepad.is_gamepad(touch.device_id) {
-                    if let Some(slot) = self.android_gamepad.slot_for(touch.device_id) {
-                        self.input
-                            .process_gamepad_axis(slot, "LeftStickX", x as f32);
-                        self.input
-                            .process_gamepad_axis(slot, "LeftStickY", y as f32);
-                        return;
-                    }
-                }
-
-                // Heuristic: if coordinates are in joystick range [-1.5, 1.5]
-                // and this touch id has no prior Started event (process_touch_move
-                // would silently drop it anyway), treat it as a joystick from an
-                // unregistered gamepad device.
-                if x.abs() <= 1.5 && y.abs() <= 1.5 && !self.input.has_active_touch(touch.id) {
-                    let slot = self.android_gamepad.register_device(touch.device_id);
+            // If this device was already identified as a gamepad via button
+            // presses, treat its touch events as stick axis data.
+            if self.android_gamepad.is_gamepad(touch.device_id) {
+                if let Some(slot) = self.android_gamepad.slot_for(touch.device_id) {
                     self.input
                         .process_gamepad_axis(slot, "LeftStickX", x as f32);
                     self.input
@@ -1081,12 +1117,26 @@ impl PlayerApp {
                 }
             }
 
-            // Normal touch processing
-            let x = touch.location.x;
-            let y = touch.location.y;
-            #[cfg(target_arch = "wasm32")]
-            let (x, y) = self.touch_to_surface(x, y);
-            self.touch_on_surface(touch.id, touch.phase, x, y);
+            // Heuristic: if coordinates are in joystick range [-1.5, 1.5]
+            // and this touch id has no prior Started event (process_touch_move
+            // would silently drop it anyway), treat it as a joystick from an
+            // unregistered gamepad device.
+            if x.abs() <= 1.5 && y.abs() <= 1.5 && !self.input.has_active_touch(touch.id) {
+                let slot = self.android_gamepad.register_device(touch.device_id);
+                self.input
+                    .process_gamepad_axis(slot, "LeftStickX", x as f32);
+                self.input
+                    .process_gamepad_axis(slot, "LeftStickY", y as f32);
+                return;
+            }
+        }
+
+        // Normal touch processing
+        let x = touch.location.x;
+        let y = touch.location.y;
+        #[cfg(target_arch = "wasm32")]
+        let (x, y) = self.touch_to_surface(x, y);
+        self.touch_on_surface(touch.id, touch.phase, x, y);
     }
 
     /// A finger at (x, y) in surface pixels, real or scripted.
@@ -1097,24 +1147,24 @@ impl PlayerApp {
         x: f64,
         y: f64,
     ) {
-            self.input.disable_touch_emulation();
-            match phase {
-                winit::event::TouchPhase::Started => {
-                    self.input.process_touch_start(id, x, y);
-                }
-                winit::event::TouchPhase::Moved => {
-                    self.input.process_touch_move(id, x, y);
-                }
-                winit::event::TouchPhase::Ended => {
-                    // Update position from the End event before gesture detection —
-                    // fast swipes may have few/no Move events between Start and End
-                    self.input.process_touch_move(id, x, y);
-                    self.input.process_touch_end(id);
-                }
-                winit::event::TouchPhase::Cancelled => {
-                    self.input.process_touch_cancel(id);
-                }
+        self.input.disable_touch_emulation();
+        match phase {
+            winit::event::TouchPhase::Started => {
+                self.input.process_touch_start(id, x, y);
             }
+            winit::event::TouchPhase::Moved => {
+                self.input.process_touch_move(id, x, y);
+            }
+            winit::event::TouchPhase::Ended => {
+                // Update position from the End event before gesture detection —
+                // fast swipes may have few/no Move events between Start and End
+                self.input.process_touch_move(id, x, y);
+                self.input.process_touch_end(id);
+            }
+            winit::event::TouchPhase::Cancelled => {
+                self.input.process_touch_cancel(id);
+            }
+        }
     }
 }
 
@@ -1126,8 +1176,14 @@ mod wheel_tests {
 
     #[test]
     fn a_notch_is_a_line_and_fifty_pixels_are_another() {
-        assert_eq!(wheel_lines(MouseScrollDelta::LineDelta(0.0, 1.0)), (0.0, 1.0));
-        assert_eq!(wheel_lines(MouseScrollDelta::LineDelta(-2.0, 0.0)), (-2.0, 0.0));
+        assert_eq!(
+            wheel_lines(MouseScrollDelta::LineDelta(0.0, 1.0)),
+            (0.0, 1.0)
+        );
+        assert_eq!(
+            wheel_lines(MouseScrollDelta::LineDelta(-2.0, 0.0)),
+            (-2.0, 0.0)
+        );
         let px = MouseScrollDelta::PixelDelta(PhysicalPosition::new(25.0, -100.0));
         assert_eq!(wheel_lines(px), (0.5, -2.0));
     }

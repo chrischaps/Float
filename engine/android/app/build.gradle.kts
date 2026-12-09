@@ -149,6 +149,7 @@ tasks.register<Copy>("copyGameAssets") {
         include("audio/**")
         include("animations/**")
         include("terrain/**")
+        include("fonts/**")
         // Exclude engine internals and build artifacts
         exclude("engine/**")
         exclude("target/**")
@@ -160,6 +161,14 @@ tasks.register<Copy>("copyGameAssets") {
     // Copy engine schemas
     from(engineDir.resolve("schemas")) {
         into("engine/schemas")
+    }
+
+    // And the packages' (#1332): each package.toml, the kernel's among them,
+    // which marks engine/schemas as the engine's, and each package's schemas/
+    from(engineDir.resolve("packages")) {
+        include("*/package.toml")
+        include("*/schemas/**")
+        into("engine/packages")
     }
 
     into(assetsDir)

@@ -1,0 +1,9 @@
+# A sprite that plays flipbooks (ADR 0139 section 7): its clip is the
+# `animator`'s, as every clip is. No `[defaults.animator]`: `animator.speed`
+# is 1.0 unwritten, and a sprite that names no clip plays none.
+[archetype.animated_sprite]
+description = "A 2D sprite entity that plays sprite-sheet clips (flipbooks) through its animator"
+components = ["transform", "sprite", "animator"]
+
+[archetype.animated_sprite.defaults.sprite]
+mode = "sprite2d"

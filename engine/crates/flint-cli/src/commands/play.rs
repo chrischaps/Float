@@ -1,130 +1,200 @@
 //! Play command — launches the game player for a scene
+//!
+//! `flint play` is `flint-player` without `--bundle` (#705): both flatten
+//! `flint_player::PlayerArgs` and launch through `flint_player::launch`,
+//! so a flag, a scene setting or a capture switch reaches the two alike.
 
-use anyhow::{Context, Result};
-use flint_scene::load_scene;
-use flint_schema::SchemaRegistry;
-use std::path::Path;
-use winit::event_loop::{ControlFlow, EventLoop};
+use anyhow::Result;
 
 #[derive(clap::Args)]
+#[command(after_help = flint_core::env::help_section(&flint_core::env::PLAYER_GROUPS))]
 pub struct PlayArgs {
-    /// Path to scene file
-    #[arg(required_unless_present = "list_gpus", default_value = "")]
-    pub scene: String,
-
-    /// Paths to schemas directories (can specify multiple)
-    #[arg(long, default_value = "schemas", action = clap::ArgAction::Append)]
-    pub schemas: Vec<String>,
-
-    /// Launch in fullscreen mode
-    #[arg(long)]
-    pub fullscreen: bool,
-
-    /// Optional input config overlay path
-    #[arg(long)]
-    pub input_config: Option<String>,
-
-    /// Initial music bus volume (linear, 0.0 = muted, 1.0 = full)
-    #[arg(long, default_value_t = 1.0)]
-    pub music_volume: f64,
-
-    /// Initial SFX bus volume (linear, 0.0 = muted, 1.0 = full)
-    #[arg(long, default_value_t = 1.0)]
-    pub sfx_volume: f64,
-
-    /// GPU adapter to use (case-insensitive substring of the adapter name,
-    /// e.g. "NVIDIA"). Overrides WGPU_ADAPTER_NAME; default prefers the
-    /// high-performance adapter. Use --list-gpus to see names.
-    #[arg(long)]
-    pub gpu: Option<String>,
-
-    /// List available GPU adapters and exit
-    #[arg(long)]
-    pub list_gpus: bool,
+    /// Every flag `flint-player` takes but `--bundle`
+    #[command(flatten)]
+    pub player: flint_player::PlayerArgs,
 }
 
-pub fn run(args: PlayArgs) -> Result<()> {
-    if args.list_gpus {
-        for a in flint_render::list_adapters() {
-            println!("{a}");
+pub fn run(mut args: PlayArgs) -> Result<()> {
+    // `--list-keys --json` reads flint's global `--json` (#1184): the
+    // player's own is `flint-player`'s, kept off the flattened args
+    args.player.json = crate::output::json();
+    flint_player::launch(args.player)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PlayArgs;
+    use clap::{CommandFactory, Parser};
+
+    /// `flint play` as its own command line, for parsing and its help
+    #[derive(clap::Parser)]
+    #[command(name = "flint-play")]
+    struct Play {
+        #[command(flatten)]
+        args: PlayArgs,
+    }
+
+    /// Each argument's id, long name and help, in the order `--help` lists
+    /// them
+    fn arguments(cmd: &clap::Command) -> Vec<(String, Option<String>, String)> {
+        cmd.get_arguments()
+            .map(|a| {
+                (
+                    a.get_id().to_string(),
+                    a.get_long().map(str::to_string),
+                    a.get_help().map(|h| h.to_string()).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// The issue's second box: the two help texts differ only by
+    /// `--bundle` and `--json` (the global `--project` and `--json` of
+    /// every `flint` command are flint's own, not the play command's)
+    #[test]
+    fn flint_play_takes_every_flint_player_flag_but_bundle() {
+        let play = arguments(&Play::command());
+        let player: Vec<_> = arguments(&flint_player::PlayerCli::command())
+            .into_iter()
+            .filter(|(id, ..)| id != "bundle" && id != "json")
+            .collect();
+        assert_eq!(play, player);
+        for flag in [
+            "screenshot",
+            "exit-after",
+            "frame-step",
+            "msaa",
+            "quality",
+            "look",
+        ] {
+            assert!(
+                play.iter()
+                    .any(|(_, long, _)| long.as_deref() == Some(flag)),
+                "--{flag}"
+            );
         }
-        return Ok(());
     }
-    flint_render::set_gpu_override(args.gpu.clone());
-    // Merge explicit schemas with auto-discovered dirs from scene path
-    let mut all_schemas = args.schemas.clone();
-    for dir in flint_schema::discover_schema_dirs(&args.scene) {
-        let s = dir.to_string_lossy().into_owned();
-        if !all_schemas.contains(&s) {
-            all_schemas.push(s);
+
+    /// #1184: `flint play --json` is flint's global flag, which a `--json`
+    /// of the player's flattened in would take from it (and then ask for
+    /// `--list-keys`), so `--list-keys --json` reads `output::json()` and
+    /// a plain `flint play --json` reaches the window refusal
+    #[test]
+    fn flint_play_leaves_json_to_the_global_flag() {
+        for words in [
+            &["flint", "play", "--json"][..],
+            &["flint", "play", "--list-keys", "--json"],
+            &["flint", "--json", "play", "--list-keys"],
+        ] {
+            let cli = crate::Cli::try_parse_from(words)
+                .unwrap_or_else(|e| panic!("{words:?}: {}", e.render()));
+            assert!(cli.json, "{words:?}");
+            let crate::Commands::Play(args) = &cli.command else {
+                panic!("{words:?} is not play");
+            };
+            assert!(!args.player.json, "{words:?}: the player's own is unset");
+            let list_keys = words.contains(&"--list-keys");
+            assert_eq!(cli.command.interactive().is_none(), list_keys, "{words:?}");
         }
     }
 
-    // Load schemas from all directories
-    let existing: Vec<&str> = all_schemas
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|p| Path::new(p).exists())
-        .collect();
-    let registry = if !existing.is_empty() {
-        SchemaRegistry::load_from_directories(&existing).context("Failed to load schemas")?
-    } else {
-        println!("Warning: No schemas directories found");
-        SchemaRegistry::new()
-    };
-
-    // Load scene
-    let (world, scene_file) = load_scene(&args.scene, &registry).context("Failed to load scene")?;
-
-    println!("Loaded scene: {}", scene_file.scene.name);
-    println!("Entities: {}", world.entity_count());
-    println!();
-    println!("Controls:");
-    println!("  WASD     - Move");
-    println!("  Mouse    - Look");
-    println!("  Space    - Jump");
-    println!("  Shift    - Sprint");
-    println!("  Escape   - Release cursor / Exit");
-    println!("  F2       - Rendering stats overlay");
-    println!("  F3       - Scene debug panels");
-    println!("  F4       - Rendering & Effects menu");
-    println!("  F11      - Toggle fullscreen");
-
-    // Create and run the event loop
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
-
-    let mut app = flint_player::PlayerApp::new(
-        world,
-        args.scene,
-        args.fullscreen,
-        args.input_config,
-        scene_file.scene.input_config.clone(),
-    );
-
-    app.scene_preload_audio = scene_file.scene.preload_audio;
-
-    // Apply initial mixer bus volumes from CLI
-    app.audio
-        .set_bus_volume(flint_player::Bus::Music, args.music_volume);
-    app.audio
-        .set_bus_volume(flint_player::Bus::Sfx, args.sfx_volume);
-
-    // Pass skybox path from scene environment settings
-    if let Some(env) = &scene_file.environment {
-        app.skybox_path = env.skybox.clone();
+    /// `flint-player` keeps its own `--json`, still only with `--list-keys`
+    #[test]
+    fn flint_player_takes_its_own_json_with_list_keys() {
+        let cli =
+            flint_player::PlayerCli::try_parse_from(["flint-player", "--list-keys", "--json"])
+                .unwrap();
+        assert!(cli.json && cli.args.list_keys);
+        let alone = flint_player::PlayerCli::try_parse_from(["flint-player", "--json"])
+            .expect_err("--json alone is refused");
+        assert!(alone.to_string().contains("--list-keys"), "{alone}");
     }
 
-    // Pass camera settings from scene
-    app.scene_camera = scene_file.camera.clone();
+    /// The issue's third box: a scene with `[environment] shadows = false`,
+    /// no default lights and a user style in its `[post_process]`, through
+    /// both entry points, builds the same player
+    #[test]
+    fn both_entry_points_play_a_scene_the_same() {
+        let dir = std::env::temp_dir().join(format!("flint-play-705-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("styles")).unwrap();
+        std::fs::create_dir_all(dir.join("schemas/components")).unwrap();
+        std::fs::write(
+            dir.join("styles/sepia705.shader.toml"),
+            "version = 1
+name = \"sepia705\"
+stage = \"display\"
+shader = \"sepia705.wgsl\"
 
-    // Pass post-processing settings from scene
-    app.scene_post_process = scene_file.post_process.clone();
+             [params.amount]
+default = 0.5
+min = 0.0
+max = 1.0
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("styles/sepia705.wgsl"),
+            "fn style(p: StylePixel) -> vec4<f32> {
+                 let g = vec3<f32>(flint_luma(p.color.rgb));
+                 return vec4<f32>(mix(p.color.rgb, g, params.amount), p.color.a);
+}
+",
+        )
+        .unwrap();
+        let scene = dir.join("dim.scene.toml");
+        std::fs::write(
+            &scene,
+            r#"[scene]
+name = "dim"
 
-    // Preserve schema paths for scene transitions (includes auto-discovered)
-    app.set_schema_paths(all_schemas);
+[environment]
+shadows = false
+default_lights = false
+ambient_sky = [0.1, 0.2, 0.3]
+diffuse_wrap = 0.4
 
-    event_loop.run_app(&mut app)?;
+[post_process.styles.sepia705]
+amount = 0.8
 
-    Ok(())
+[entities.box]
+"#,
+        )
+        .unwrap();
+        let scene = scene.to_string_lossy().to_string();
+        let schemas = dir.join("schemas").to_string_lossy().to_string();
+        let words = [scene.as_str(), "--schemas", schemas.as_str(), "--msaa", "4"];
+
+        let play = Play::try_parse_from(std::iter::once("flint-play").chain(words))
+            .unwrap()
+            .args
+            .player
+            .prepare(None)
+            .unwrap()
+            .app;
+        let player =
+            flint_player::PlayerCli::try_parse_from(std::iter::once("flint-player").chain(words))
+                .unwrap()
+                .args
+                .prepare(None)
+                .unwrap()
+                .app;
+
+        for app in [&play, &player] {
+            assert!(!app.scene.shadows, "shadows = false");
+            assert!(!app.scene.default_lights, "default_lights = false");
+            assert_eq!(app.launch.msaa_sample_count, 4);
+            assert!(
+                app.scene_post_config().styles.is_enabled("sepia705"),
+                "the scene's user style survives into its post config"
+            );
+        }
+        assert_eq!(play.scene.ambient, player.scene.ambient);
+        assert_eq!(play.scene.diffuse_wrap, player.scene.diffuse_wrap);
+        assert_eq!(
+            format!("{:?}", play.scene_post_config()),
+            format!("{:?}", player.scene_post_config())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
