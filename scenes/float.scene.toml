@@ -32,6 +32,16 @@ input_config = "config/input.toml"
 echo = { time = 0.22, feedback = 0.3, mix = 0.0 }
 reverb = { feedback = 0.9, damping = 0.15, mix = 0.0 }
 
+# The air (#19): everything heard through the air rather than the water or
+# the raft (the wind, rain and storm-howl beds, thunder, the birds' cries,
+# the whale's boom) plays on this bus, under sfx, so --sfx-volume still
+# covers it. water_ambience.rhai ducks it in one call when a swell buries
+# the eye. It's declared here, not in flint.toml, because the itch.io build
+# (tools/package.py) ships the scene but not flint.toml, and a bus that
+# exists only in flint.toml would be missing there, and the duck with it.
+[audio.buses.air]
+parent = "sfx"
+
 [post_process]
 bloom_enabled = true
 bloom_intensity = 0.06
@@ -261,6 +271,7 @@ autoplay = true
 
 [entities.rain_ambience]
 [entities.rain_ambience.audio_source]
+bus = "air"
 file = "audio/rain_loop.ogg"
 loop = true
 autoplay = true
@@ -269,6 +280,7 @@ volume = 0.0
 
 [entities.storm_howl]
 [entities.storm_howl.audio_source]
+bus = "air"
 file = "audio/storm_howl.ogg"
 loop = true
 autoplay = true
@@ -381,6 +393,7 @@ loop = true
 autoplay = true
 spatial = false
 volume = 0.3
+bus = "air"
 
 # ── Near-field water: wash loops ride the raft edges (positioned every
 #    frame by water_ambience.rhai; volumes follow local water activity).
@@ -470,6 +483,7 @@ lowpass_near_hz = 2500.0
 lowpass_dist = 1.2
 drunk_echo = 0.25
 calm_reverb = 0.3
+air_under = 0.2
 [entities.water_ambience.script]
 source = "water_ambience.rhai"
 
@@ -503,15 +517,16 @@ debug_log = false
 source = "raft_audio.rhai"
 
 # ── Music (M7): four time-of-day beds crossfaded by music.rhai. The
-#    sources keep autoplay = true and start at volume 0 — the script
-#    only fades them (its choice since Flint #2069 added
-#    play_audio/stop_audio; before, it was the engine's limit). ──
+#    sources are autoplay = false: each swell starts its bed from the
+#    top of the file with play_audio and the ebb stops it (Float #20,
+#    Flint #2069). Their volume is only the time-of-day weight; the
+#    swell gate and the storm/calm ducks are the music BUS's level. ──
 
 [entities.music_day]
 [entities.music_day.audio_source]
 file = "audio/music_day.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -520,7 +535,7 @@ bus = "music"
 [entities.music_dusk.audio_source]
 file = "audio/music_dusk.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -529,7 +544,7 @@ bus = "music"
 [entities.music_night.audio_source]
 file = "audio/music_night.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -538,7 +553,7 @@ bus = "music"
 [entities.music_deep.audio_source]
 file = "audio/music_deep.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"

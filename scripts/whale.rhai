@@ -92,6 +92,7 @@ fn on_update() {
                 volume: boom_vol * global::PLACED_GAIN,
                 min_distance: global::FLAT_REACH,
                 max_distance: global::FLAT_REACH * 2.0,
+                bus: "air",   // heard through the air: ducked under water
             });
             boom_t = -1.0;
         }
