@@ -183,8 +183,10 @@ Follows local wave steepness; swells with the bioluminescent bloom.
 
 ### breach_splash.ogg (~3 s one-shot, peak ~0.9)
 
-Played non-spatial by `whale.rhai` at splash-down, delayed by distance
-at the speed of sound (the boom arrives after the sight).
+Played by `whale.rhai` at splash-down, placed at the splash point (the
+bearing is the clue where to look), delayed by distance at the speed of
+sound (the boom arrives after the sight). The placement is flat-reach:
+it adds direction only, so the distance stays baked into the asset.
 
 > A huge whale crashing back into the sea far away across open water:
 > a distant deep splash, a low boom rolling over the sea, a faint
@@ -192,7 +194,9 @@ at the speed of sound (the boom arrives after the sight).
 
 ### bird_chirp_1..2 (~1 s one-shots, peak ~0.4)
 
-Sparse cries while the dawn V crosses (`birds.rhai`).
+Sparse cries while the dawn V crosses (`birds.rhai`), each placed at
+one bird of the flock, so the cries cross the sky with it. Keep them
+mono and dry of any stereo width: the engine pans them.
 
 > Two or three distant seabird cries over open ocean at dawn, sparse
 > and far away, soft and airy, no flocks squawking, no people.

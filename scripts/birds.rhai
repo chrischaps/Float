@@ -26,6 +26,11 @@
 // screen-left → screen-right, closer and lower than ambient passes.
 
 const MAX_POOL = 9;
+// A cry is a placed one-shot (#15) with whale.rhai's flat reach and
+// head-on gain (derived there): the placement gives the bearing, the
+// script's distance line the level.
+const FLAT_REACH = 2000.0;
+const PLACED_GAIN = 1.302;
 
 let next_timer = -1.0;     // real seconds until the next attempt
 let encore_pending = false; // next attempt is a chained encore (no roll)
@@ -258,15 +263,14 @@ fn on_update() {
         return;
     }
 
-    // Sparse cries drifting across — far off, so non-spatial and faint
-    // (one-shot spatial tracks cap at 25 m; the flock is ~110 m out).
-    // Bigger flocks cry more often.
+    // Sparse cries, faint and far. Bigger flocks cry more often. A cry
+    // comes from one bird of the V, a different one each time, so the
+    // cries spread across the formation and cross the sky with it.
     chirp_t -= dt;
+    let crier = -1;
     if chirp_t <= 0.0 {
-        let dist = get_field(me, "birds",
-            if title_flight { "title_distance" } else { "distance" });
-        let which = if random() < 0.5 { 1 } else { 2 };
-        play_sound("audio/bird_chirp_" + which + ".ogg", clamp(20.0 / dist, 0.05, 0.25));
+        crier = (random() * count.to_float()).to_int();
+        if crier >= count { crier = count - 1; }
         chirp_t = random_range(2.5, 6.5) * 5.0 / count.to_float();
     }
 
@@ -287,5 +291,19 @@ fn on_update() {
         let flap = sin(t * (5.3 + i.to_float() * 0.45) + ph) * 17.0;
         set_position(e, x, y, z);
         set_rotation(e, 0.0, hdg, flap);
+        if i == crier {
+            // Placed where the bird is as it cries (a ~1 s cry; the flock
+            // moves a few degrees under it). The reach is flat, so the
+            // level stays the script's distance line, as it was centred,
+            // and PLACED_GAIN keeps a cry heard head-on at that level.
+            let dist = get_field(me, "birds",
+                if title_flight { "title_distance" } else { "distance" });
+            let which = if random() < 0.5 { 1 } else { 2 };
+            play_sound_at("audio/bird_chirp_" + which + ".ogg", x, y, z, #{
+                volume: clamp(20.0 / dist, 0.05, 0.25) * global::PLACED_GAIN,
+                min_distance: global::FLAT_REACH,
+                max_distance: global::FLAT_REACH * 2.0,
+            });
+        }
     }
 }
