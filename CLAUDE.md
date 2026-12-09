@@ -125,6 +125,17 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   scale their bus for the WHOLE run, under every volume a script sets
   (Flint #2071 — before, only where the bus started); `--mute` silences the
   main track while sounds still play.
+  The sfx bus has two spaces (#23), declared in the scene's
+  `[audio.buses.sfx]` (`echo` 0.22 s / feedback 0.3, `reverb` feedback
+  0.9 / damping 0.15) and silent until `water_ambience.rhai` turns one up:
+  the echo at `drunk_echo` × a drunk tear's published `mix` (the ghost,
+  heard), the reverb at `calm_reverb` × the dead calm's `calm` (F3 "Water
+  ambience" sliders; 0 = dry). A `reverb`/`echo` table that leaves out
+  `mix` STARTS AT 0.3 (Flint's `SPACE_MIX`), so the scene says `mix = 0`.
+  No reader returns a bus's echo/reverb mix (nor does the F3 Audio panel):
+  check "dry outside the event" by diffing `--sound-out` WAVs against a
+  run without the script (same `--seed`): at #23 they were sample-identical
+  outside each event. Everything on sfx is in the room, child buses too.
 - Float's looping `audio_source` COMPONENT sources (`music_*`, `wash_*`,
   beds) are `autoplay = true` at volume 0 and scripts only fade them. That
   is Float's choice, no longer the engine's limit: since Flint #2069
