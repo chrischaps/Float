@@ -28,8 +28,10 @@ under data/ next to data/scenes/ -- the shape of the repo is load-bearing and
 must be preserved, not flattened.
 
 The reference check at the end is not ceremony. A one-shot sound whose file is
-missing fails SILENTLY at runtime (a log warning, no audio), so a dropped .ogg
-would ship undetected and only show up as a hole in the soundscape.
+missing plays nothing. The engine names it in the [sound] lines that end the
+run's log (Flint #2076), but a packaged build's log is %TEMP%\float_log.txt and
+nobody reads it, so a dropped .ogg would ship undetected and only show up as a
+hole in the soundscape.
 """
 
 from __future__ import annotations

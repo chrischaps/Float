@@ -259,7 +259,8 @@ fn on_update() {
     }
 
     // Sparse cries drifting across — far off, so non-spatial and faint
-    // (one-shot spatial tracks cap at 25 m; the flock is ~110 m out).
+    // (the flock is ~110 m out, past a placed one-shot's DEFAULT 25 m reach;
+    // play_sound_at's max_distance/rolloff options could carry it).
     // Bigger flocks cry more often.
     chirp_t -= dt;
     if chirp_t <= 0.0 {

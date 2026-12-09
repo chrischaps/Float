@@ -225,8 +225,9 @@ fn on_update() {
             set_position(splash, x, sea, z);
             emit_burst(splash, 90);
             // The sound arrives after the sight — ~340 m/s across the
-            // distance. A one-shot spatial track caps at 25 m, so the far
-            // boom plays non-spatial; distance is rendered into the asset
+            // distance. The far boom plays non-spatial (a placed one-shot
+            // reaches 25 m by DEFAULT; its max_distance option could go
+            // further, but it isn't asked to); distance is rendered into the asset
             // itself (breach_splash is generated pre-muffled for ~130 m —
             // see tools/generate_audio.py) with volume scaled on top.
             let dist = get_field(me, "whale", "distance");

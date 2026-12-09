@@ -1,7 +1,8 @@
 // water_ambience.rhai — the continuous voice of the water, between the slaps.
 //
-// Three jobs, all volume-shaping (component sources have no play/stop —
-// they spawn autoplay at volume 0 and are only ever faded):
+// Three jobs, all volume-shaping (the component sources spawn autoplay at
+// volume 0 and are only ever faded — Float's choice; play_audio/stop_audio
+// exist since Flint #2069):
 //
 //  1. Four spatial wash loops ride the raft's edge midpoints (set_position
 //     each frame so the gurgle pans as you scoot and look around). Each
