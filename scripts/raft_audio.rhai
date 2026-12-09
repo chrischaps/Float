@@ -23,6 +23,11 @@
 // seat point (raft-local seat_x/seat_z from seat_camera — set_field is
 // deferred, so guard against unset), a small bright splash lands there.
 //
+// The voice cap counts what is really sounding (#22): every slap, runoff
+// and settle plays in the "slap" group, and the gates ask the mixer how
+// many of those are still playing. Hard slaps always play. Drips, legs
+// and creaks are outside the cap.
+//
 // Rotation convention (raft.rhai): Euler DEGREES ZYX; rotation.x positive
 // tilts +Z (bow) down, rotation.z positive lifts +X (starboard).
 
@@ -41,7 +46,6 @@ let prev_leg_gap = 0.0;
 let leg_seen = false;
 let leg_refr = 0.0;
 let creak_cooldown = 0.0;
-let voices = 0.0;
 let rng = 0;
 let initialized = false;
 let warmup = 0.0;   // silent settle window after init (see below)
@@ -137,7 +141,11 @@ fn on_update() {
         return;
     }
 
-    voices = max(voices - dt / 1.2, 0.0);   // ~mean one-shot length
+    // playing_sounds() is the mix as this frame BEGAN: the slaps started
+    // this frame are added on top. Asked at most once a frame, and only
+    // when an edge crosses the waterline (every counted sound needs one).
+    let slaps_sounding = -1;
+    let slaps_new = 0;
 
     // ── Edge slaps: water crossing the log underside, moving up ─────
     for e in 0..4 {
@@ -151,10 +159,15 @@ fn on_update() {
         let gap = h - ey[e];
         let v_rel = w_vy - deck_vy;   // + = water approaching the deck
 
+        if slaps_sounding < 0 && (prev_gap[e] < 0.0) != (gap < 0.0) {
+            slaps_sounding = playing_sounds(#{ group: "slap" }).len();
+        }
+        let room = (slaps_sounding + slaps_new).to_float() < max_voices;
+
         // ── Crest breach: the surface drops out from under the logs ─
         if prev_gap[e] >= 0.0 && gap < 0.0 && -v_rel > breach_v_min {
             airborne[e] = land_window;   // the physical event arms the land
-            if breach_refr[e] <= 0.0 && voices < max_voices {
+            if breach_refr[e] <= 0.0 && room {
                 rng = (rng * 1103515245 + 12345) % 2147483648;
                 let r_var = rng.to_float() / 2147483648.0;
                 rng = (rng * 1103515245 + 12345) % 2147483648;
@@ -165,9 +178,10 @@ fn on_update() {
                 let vol = clamp(breach_vol + breach_vol_gain * ib, 0.0, 0.6);
                 // the sound is water leaving the wood — play at the logs
                 play_sound_at("audio/runoff_" + which + ".ogg",
-                              ex[e], ey[e], ez[e], vol,
-                              1.0 + (r_pitch * 2.0 - 1.0) * 0.1);
-                voices += 1.0;
+                              ex[e], ey[e], ez[e],
+                              #{ volume: vol, pitch: 1.0 + (r_pitch * 2.0 - 1.0) * 0.1,
+                                 group: "slap" });
+                slaps_new += 1;
                 breach_refr[e] = breach_refractory;
 
                 // a hard breach keeps trickling after the rush
@@ -188,6 +202,8 @@ fn on_update() {
                 if dbg {
                     print("breach edge=" + e + " I=" + ib + " v_rel=" + v_rel);
                 }
+            } else if dbg && breach_refr[e] <= 0.0 {
+                print("breach skipped edge=" + e + " sounding=" + (slaps_sounding + slaps_new));
             }
         }
 
@@ -196,7 +212,7 @@ fn on_update() {
             let i = clamp((v_rel - v_min) / (v_ref - v_min), 0.0, 1.0);
             let big = i >= med_max;
 
-            if big || voices < max_voices {
+            if big || room {
                 rng = (rng * 1103515245 + 12345) % 2147483648;
                 let r_var = rng.to_float() / 2147483648.0;
                 rng = (rng * 1103515245 + 12345) % 2147483648;
@@ -220,8 +236,9 @@ fn on_update() {
 
                 let vol = clamp(base_vol + vol_gain * i, 0.0, 0.85);
                 let pitch = 1.0 + (r_pitch * 2.0 - 1.0) * 0.12 - 0.05 * i;
-                play_sound_at(asset, ex[e], h, ez[e], vol, pitch);
-                voices += 1.0;
+                play_sound_at(asset, ex[e], h, ez[e],
+                              #{ volume: vol, pitch: pitch, group: "slap" });
+                slaps_new += 1;
                 refr[e] = refr_max + (refr_min - refr_max) * i;
 
                 // big slaps leave water running off the logs
@@ -242,6 +259,8 @@ fn on_update() {
                 if dbg {
                     print("slap edge=" + e + " I=" + i + " v_rel=" + v_rel + " tier=" + tier);
                 }
+            } else if dbg {
+                print("slap skipped edge=" + e + " I=" + i + " sounding=" + (slaps_sounding + slaps_new));
             }
         }
 
@@ -249,7 +268,7 @@ fn on_update() {
         //    the receding back face too gently for the slap threshold —
         //    but the breach promised this sound ─────────────────────────
         if prev_gap[e] < 0.0 && gap >= 0.0 && v_rel <= v_min && airborne[e] >= 0.0 {
-            if v_rel > land_v_min && refr[e] <= 0.0 && voices < max_voices {
+            if v_rel > land_v_min && refr[e] <= 0.0 && room {
                 rng = (rng * 1103515245 + 12345) % 2147483648;
                 let r_var = rng.to_float() / 2147483648.0;
                 rng = (rng * 1103515245 + 12345) % 2147483648;
@@ -259,14 +278,17 @@ fn on_update() {
                 let which = 1 + (r_var * 2.999).to_int();
                 play_sound_at("audio/settle_" + which + ".ogg",
                               ex[e], h, ez[e],
-                              settle_vol * (0.5 + 0.5 * il),
-                              0.95 + (r_pitch * 2.0 - 1.0) * 0.08);
-                voices += 1.0;
+                              #{ volume: settle_vol * (0.5 + 0.5 * il),
+                                 pitch: 0.95 + (r_pitch * 2.0 - 1.0) * 0.08,
+                                 group: "slap" });
+                slaps_new += 1;
                 refr[e] = refr_max;
 
                 if dbg {
                     print("settle edge=" + e + " I=" + il + " v_rel=" + v_rel);
                 }
+            } else if dbg && v_rel > land_v_min && refr[e] <= 0.0 {
+                print("settle skipped edge=" + e + " sounding=" + (slaps_sounding + slaps_new));
             }
             airborne[e] = -1.0;   // any re-contact consumes the window
         }

@@ -251,7 +251,10 @@ the smoothed raft. (1) `raft_audio.rhai` — per-edge slap detection: a
 zero-crossing of the water over the log underside, intensity = relative
 approach speed via `ocean_velocity_y`, mapped to lap/soft → med → hard
 asset tiers, per-edge refractories (no global cooldown), drip tails,
-polyphony cap, leg splashes at the seat point. Crest passage is the
+polyphony cap (`max_voices`: slaps, runoffs and settles play in the
+`slap` group and the gate counts `playing_sounds(#{ group: "slap" })`
+plus this frame's starts, since the account is as the frame BEGAN — #22;
+it was a 1.2 s decay guess), leg splashes at the seat point. Crest passage is the
 mirror pair: the downward zero-crossing (surface dropping off the logs)
 plays a `runoff_*` breach and ARMS the edge; armed re-contact inside
 `land_window` plays a `settle_*` at the lowered `land_v_min` — needed
