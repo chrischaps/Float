@@ -138,6 +138,10 @@ README = """\
   Mouse, or right stick .... look
   A / D, or left stick ..... scoot around the edge of the raft
   Any key .................. begin (dismisses the title)
+  - and = .................. the whole game quieter / louder (or the
+                             numpad's - and +; hold to keep going)
+  M ........................ the music off / on
+                             Both are remembered the next time you play.
   Escape ................... let go of the mouse -- click to take it back
   Escape again ............. quit
   F11 ...................... fullscreen / windowed

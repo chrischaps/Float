@@ -69,6 +69,36 @@ kind = "button"
 type = "mouse_button"
 button = "Left"
 
+# ── The player's volume (#21): scripts/volume.rhai ─────────────────────
+# Minus / Equal step the whole game down / up (Equal's shifted glyph is +,
+# which the on-screen line shows), as do the numpad's - and +. M turns the
+# music off and on. The engine keeps both between runs. The title card stays
+# up for these: turning the sound down is not "I'm here".
+
+[actions.volume_down]
+kind = "button"
+[[actions.volume_down.bindings]]
+type = "key"
+code = "Minus"
+[[actions.volume_down.bindings]]
+type = "key"
+code = "NumpadSubtract"
+
+[actions.volume_up]
+kind = "button"
+[[actions.volume_up.bindings]]
+type = "key"
+code = "Equal"
+[[actions.volume_up.bindings]]
+type = "key"
+code = "NumpadAdd"
+
+[actions.music_toggle]
+kind = "button"
+[[actions.music_toggle.bindings]]
+type = "key"
+code = "KeyM"
+
 # ── Debug ───────────────────────────────────────────────────────────────
 
 [actions.toggle_debug]
@@ -83,6 +113,8 @@ code = "F1"
 # finger's travel in points times `sensitivity` counts, at mouse_sens rad
 # per count: a swipe across a phone is a little over a quarter turn). Each
 # button drives the scoot axis from its own end, as A and D do.
+# No volume buttons (#21): a tablet has its own volume keys, and a corner
+# control that is always there would be the one thing on screen.
 
 [touch_controls]
 opacity = 0.75

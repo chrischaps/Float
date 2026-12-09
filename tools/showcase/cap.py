@@ -165,6 +165,7 @@ def run_shot(name, out, preview, keep=False):
            "--screenshot-every", repr(every), "--exit-after", repr(t1)]
     if not preview:
         cmd += ["--msaa", "4"]
+    cmd += ["--save-dir", fresh_saves(out)]
     env = dict(os.environ, FLINT_VSYNC="0", RUST_LOG="warn,script=info")
     try:
         r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True,
@@ -192,6 +193,17 @@ def run_shot(name, out, preview, keep=False):
     return msg
 
 
+def fresh_saves(out):
+    """An empty --save-dir for one run. The player's own volumes (#21:
+    volume.rhai's - / = / M, kept in <config>/float/audio.toml) would
+    otherwise reach the films: a muted music bus in the take, and the volume
+    line drawn over the opening frames to say so."""
+    d = os.path.join(out, "_saves")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    return d
+
+
 def run_still(name, shot, scene, inp, temps, out, t0, preview):
     """One frame at game time t0 -> <out>/<name>.png."""
     w, h = (960, 540) if preview else shot.get("size", (2560, 1440))
@@ -202,6 +214,7 @@ def run_still(name, shot, scene, inp, temps, out, t0, preview):
            "--screenshot", png, "--screenshot-at", repr(t0), "--exit-after", repr(t0 + 0.2)]
     if not preview:
         cmd += ["--msaa", "4"]
+    cmd += ["--save-dir", fresh_saves(out)]
     try:
         r = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, FLINT_VSYNC="0"),
                            capture_output=True, text=True, encoding="utf-8", errors="replace")

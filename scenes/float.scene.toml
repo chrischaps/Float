@@ -212,6 +212,13 @@ locked = 1.0           # PUBLISHED (script-owned): 0 the moment a key lands
 [entities.title_controller.script]
 source = "title.rhai"
 
+# The player's volume (#21): - / = step everything, M the music, shown as
+# one fading line in the title's type. No component: the volumes are the
+# engine's (set_user_bus_volume), kept between runs.
+[entities.volume_controller]
+[entities.volume_controller.script]
+source = "volume.rhai"
+
 # Rain: a camera-following box emitter 9 m overhead (weather.rhai
 # repositions it every frame, slants the fall with the wind via the
 # live-mutable gravity field, and scales emission with the state).
