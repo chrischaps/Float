@@ -490,15 +490,16 @@ debug_log = false
 source = "raft_audio.rhai"
 
 # ── Music (M7): four time-of-day beds crossfaded by music.rhai. The
-#    sources keep autoplay = true and start at volume 0 — the script
-#    only fades them (its choice since Flint #2069 added
-#    play_audio/stop_audio; before, it was the engine's limit). ──
+#    sources are autoplay = false: each swell starts its bed from the
+#    top of the file with play_audio and the ebb stops it (Float #20,
+#    Flint #2069). Their volume is only the time-of-day weight; the
+#    swell gate and the storm/calm ducks are the music BUS's level. ──
 
 [entities.music_day]
 [entities.music_day.audio_source]
 file = "audio/music_day.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -507,7 +508,7 @@ bus = "music"
 [entities.music_dusk.audio_source]
 file = "audio/music_dusk.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -516,7 +517,7 @@ bus = "music"
 [entities.music_night.audio_source]
 file = "audio/music_night.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"
@@ -525,7 +526,7 @@ bus = "music"
 [entities.music_deep.audio_source]
 file = "audio/music_deep.ogg"
 loop = true
-autoplay = true
+autoplay = false
 spatial = false
 volume = 0.0
 bus = "music"

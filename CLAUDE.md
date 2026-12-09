@@ -89,8 +89,9 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   `play_sound_at(name,x,y,z,#{volume, pitch, bus, min_distance,
   max_distance, rolloff, max_same, doppler, send, group})`,
   `set_audio_lowpass(hz[,fade])`.
-  Audio since the 2026-12-08 pull (Flint #2067–#2102; Float uses none of it
-  yet): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
+  Audio since the 2026-12-08 pull (Flint #2067–#2102; only `music.rhai`
+  uses it so far — `play_audio`/`stop_audio` and the faded
+  `set_bus_volume`, #20): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
   `audio_source` (#2069; `audio_source.rolloff` too); `play_sound_on(entity,
   name[,opts])` hangs a sound on an entity and `set_sound_position(handle,
   x,y,z)` moves one (#2075, with Doppler); `set_bus_volume(bus, v[,fade])`,
@@ -121,15 +122,29 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   `music_*` beds are tagged in the scene); Float's one-shots all play on
   sfx (the options map takes `bus`, but no script passes it). Bus
   gain multiplies UNDER per-sound volumes, so script fades keep working.
+  `music.rhai` OWNS the music bus's game volume (#20): the swell/ebb gate
+  times the storm and dead-calm ducks, sent once per change as a mixer
+  fade (`set_bus_volume("music", v, secs)`, dB-even); the beds' own
+  `volume` is only `master_volume` x their time-of-day weight. Nothing
+  else may `set_bus_volume("music", ..)`.
   `flint-player --music-volume X --sfx-volume Y` (also on `flint play`)
   scale their bus for the WHOLE run, under every volume a script sets
   (Flint #2071 — before, only where the bus started); `--mute` silences the
   main track while sounds still play.
-- Float's looping `audio_source` COMPONENT sources (`music_*`, `wash_*`,
-  beds) are `autoplay = true` at volume 0 and scripts only fade them. That
-  is Float's choice, no longer the engine's limit: since Flint #2069
-  `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop a
-  source (`autoplay = false` waits for `play_audio`). A placed (spatial)
+- Float's looping `audio_source` COMPONENT beds (`wash_*`, ocean/wind/
+  rain/storm beds) are `autoplay = true` at volume 0 and scripts only fade
+  them. That is Float's choice, no longer the engine's limit: since Flint
+  #2069 `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop a
+  source (`autoplay = false` waits for `play_audio`). The four `music_*`
+  beds use it (#20): `autoplay = false`, each swell `play_audio`s its beds
+  from the top of the file, a bed is `stop_audio`ed when the ebb's fade
+  reaches the bus floor (0.03, −30 dB — a dB-even fade to 0 is silent for
+  its last third) or its weight reaches 0. GOTCHA: a volume written only
+  when it moves `> 0.002` can strand a fading bed at up to 0.002, above the
+  mixer's `SILENT_VOLUME` (0.001), so it is never culled and plays on
+  unheard — measured on the old music ebb (0.0013, −47 dB); write a final 0
+  (music.rhai does; the weather/wash beds still use the bare threshold).
+  A placed (spatial)
   loop held at volume 0 is paused by the mixer and resumes in place
   (`sync.rs` `cull_inaudible`). One-shots: `play_sound` /
   `play_sound_at` play cached files fire-and-forget. 25 m is only
@@ -175,7 +190,8 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
 M0 scaffold ✅ → M1 ocean core ✅ → M2 raft buoyancy + first person ✅ →
 M3 sky/time-of-day ✅ → M4 legs + refraction/turbidity ✅ → M5 audio ✅ →
 M7 music wiring ✅ (`scripts/music.rhai` crossfades 4 TOD beds with a
-swell/ebb gate; `audio/music_*.ogg` are placeholders until the ElevenLabs
+swell/ebb gate on the music bus; each swell starts its bed from the top,
+#20; `audio/music_*.ogg` are placeholders until the ElevenLabs
 tracks from `specs/elevenlabs_audio_prompts.md` are generated; the
 day-length ramp gets an intro stretch counterweight — the music hour
 lerps from scene start to `intro_sync_hour` of `intro_sync_day`, so the
