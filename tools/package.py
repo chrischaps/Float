@@ -32,6 +32,14 @@ missing plays nothing. The engine names it in the [sound] lines that end the
 run's log (Flint #2076), but a packaged build's log is %TEMP%\float_log.txt and
 nobody reads it, so a dropped .ogg would ship undetected and only show up as a
 hole in the soundscape.
+
+The reference check reads double-quoted strings, so it can't see a name a
+script builds in backticks (`audio/dunk_in_${n}.ogg`), and a numbered family
+passes it if one member survived. So after it, the staged build is PLAYED:
+playtests/soundscape.rhai runs headless against data/scenes/float.scene.toml
+(the packaged scene, schemas and audio) with --strict, which fails on any
+sound a script names that is no file, and the report's unknown sounds and
+buses must be empty. Nothing is zipped unless it passes (#18).
 """
 
 from __future__ import annotations
@@ -41,13 +49,17 @@ import json
 import re
 import shutil
 import struct
+import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 EXE_SRC = ROOT / "engine" / "target" / "release" / "flint-player.exe"
+FLINT_CLI = ROOT / "engine" / "target" / "release" / "flint.exe"
+PLAYTEST = ROOT / "playtests" / "soundscape.rhai"
 
 # The scene is the entry point; everything else is what it reaches.
 SCENE = "scenes/float.scene.toml"
@@ -214,6 +226,24 @@ README = """\
 # ────────────────────────────────────────────────────────────────────────
 
 
+def shipped_packages() -> list[str]:
+    """The engine packages the build carries, as flint.toml's [packages] says.
+
+    A standard package is in unless set to false; a feature package only when
+    it is listed (ADR 0136, 0138) -- the same rule `flint build` follows.
+    """
+    listed = tomllib.loads((ROOT / "flint.toml").read_text(encoding="utf-8")).get("packages", {})
+    names = []
+    for manifest in sorted((ROOT / "engine" / "packages").glob("*/package.toml")):
+        pkg = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
+        name = pkg.get("name", manifest.parent.name)
+        tier = pkg.get("tier", "standard")
+        wanted = listed.get(name, tier != "feature")
+        if wanted is not False:
+            names.append(manifest.parent.name)
+    return names
+
+
 def stage(dest: Path) -> None:
     """Copy the payload into `dest`, mirroring the repo's directory shape."""
     if dest.exists():
@@ -229,6 +259,14 @@ def stage(dest: Path) -> None:
     shutil.copytree(ROOT / "scripts", data / "scripts", ignore=shutil.ignore_patterns("*.bak"))
     shutil.copytree(ROOT / "schemas", data / "schemas")
     shutil.copytree(ROOT / "engine" / "schemas", data / "engine-schemas")
+    # Since Flint's packages (ADR 0136) a package keeps its own components'
+    # schemas (audio_source, ocean, particle_emitter, skeleton ...) under
+    # engine/packages/<name>/schemas, which the repo finds through flint.toml
+    # and a packaged build has no way to: they merge into the engine layer.
+    for name in shipped_packages():
+        pkg_schemas = ROOT / "engine" / "packages" / name / "schemas"
+        if pkg_schemas.is_dir():
+            shutil.copytree(pkg_schemas, data / "engine-schemas", dirs_exist_ok=True)
     shutil.copytree(ROOT / "audio", data / "audio", ignore=shutil.ignore_patterns("*.wav"))
     shutil.copytree(ROOT / "sprites", data / "sprites")
     shutil.copytree(ROOT / "config", data / "config")
@@ -323,6 +361,47 @@ def validate(data: Path) -> list[str]:
     return problems
 
 
+def playtest(data: Path) -> list[str]:
+    """Play the STAGED scene through the soundscape playtest; its problems.
+
+    Headless and on the game clock (no window, GPU or sound card): 160 game
+    seconds, about 15 s of wall time on an idle machine.
+    """
+    if not FLINT_CLI.exists():
+        return [f"{FLINT_CLI.relative_to(ROOT)} not found -- run build.bat first"]
+    report = DIST / "soundscape-playtest.json"
+    if report.exists():
+        report.unlink()
+    cmd = [
+        str(FLINT_CLI), "playtest", str(data / "scenes" / "float.scene.toml"),
+        "--schemas", str(data / "engine-schemas"),
+        "--schemas", str(data / "schemas"),
+        "--strict",
+        "--test-script", str(PLAYTEST),
+        "--timeout", "170",
+        "--report", str(report),
+    ]
+    print(f"\nplaying  {PLAYTEST.relative_to(ROOT)} against the staged scene")
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # The verdict, the [sound] lines and any failed assertion -- not the load chatter.
+    for line in (proc.stdout + proc.stderr).splitlines():
+        if line.startswith(("PASS", "FAIL", "  ")):
+            print(f"  {line.strip()}")
+
+    problems = []
+    if proc.returncode != 0:
+        problems.append(f"the soundscape playtest failed (exit {proc.returncode}); report: {report.relative_to(ROOT)}")
+    if report.exists():
+        sound = json.loads(report.read_text(encoding="utf-8")).get("sound") or {}
+        for name in sorted(sound.get("unknown_sounds") or {}):
+            problems.append(f"unknown sound: '{name}' is named by a script but is no file in data/audio/")
+        for name in sorted(sound.get("unknown_buses") or {}):
+            problems.append(f"unknown bus: '{name}'")
+    else:
+        problems.append("the soundscape playtest wrote no report")
+    return problems
+
+
 # ────────────────────────────────────────────────────────────────────────
 #  Archive
 # ────────────────────────────────────────────────────────────────────────
@@ -349,6 +428,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Package Float for distribution (Windows).")
     ap.add_argument("--version", default="1.0", help="version string used in the archive name")
     ap.add_argument("--no-zip", action="store_true", help="stage the folder but skip the archive")
+    ap.add_argument(
+        "--skip-playtest",
+        action="store_true",
+        help="don't play the staged build through playtests/soundscape.rhai (implies --no-zip)",
+    )
     args = ap.parse_args()
 
     if not EXE_SRC.exists():
@@ -375,6 +459,17 @@ def main() -> int:
         return 1
 
     data = stage_dir / "data"
+    if args.skip_playtest:
+        print("\nwarning: --skip-playtest -- the staged build's sound is unchecked, so nothing is zipped")
+        args.no_zip = True
+    else:
+        problems = playtest(data)
+        if problems:
+            print("\nPACKAGE REFUSED -- its soundscape doesn't play:")
+            for p in problems:
+                print(f"  {p}")
+            return 1
+
     for name in ("audio", "models", "scripts", "scenes", "sprites", "textures", "schemas", "engine-schemas", "config"):
         print(f"  {name:<16}{human(tree_size(data / name)):>10}")
     print(f"  {'Float.exe':<16}{human((data / 'Float.exe').stat().st_size):>10}")
