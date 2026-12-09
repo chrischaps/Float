@@ -95,9 +95,16 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
 - Looping `audio_source` COMPONENT sources (`music_*`, `wash_*`, beds) must
   keep `autoplay = true`: components have no play/stop — scripts only fade
   their volumes. One-shots are different: `play_sound` /
-  `play_sound_at` play cached files fire-and-forget (spatial one-shot
-  tracks are hardcoded to 25 m max distance — distant events like the
-  whale breach must use non-spatial `play_sound` with scaled volume).
+  `play_sound_at` play cached files fire-and-forget. 25 m is only
+  `play_sound_at`'s DEFAULT reach: its options map takes `min_distance`,
+  `max_distance`, `rolloff` (a one-shot placed past `max_distance` is
+  never started). Distant wildlife is placed with a FLAT reach (#15):
+  `min_distance` 2000 m, so the engine's falloff stays at 1 and the
+  script's own distance line sets the level, times `PLACED_GAIN` 1.302
+  — the inverse of the ears' head-on share (0.768, flint-audio
+  `pan.rs` `Ears::gains`), so a sound faced is as loud as the centred
+  `play_sound` it replaced (side 0.93×, behind 0.63×). Thunder stays
+  centred: a strike has a distance, no bearing.
 - Every `*.ogg` in `audio/` is auto-preloaded at scene load; a one-shot
   referencing a file NOT in `audio/` fails silently (a log warn, no sound).
 - `blend_to` writes the animator's `blend_target` field; the engine
@@ -204,7 +211,8 @@ edges (volume follows local water activity), a foam-fizz loop following
 steepness (+ `foam_glow` bloom nights), ocean/wind bed volumes scaled by
 sea energy from the ocean component, and a proximity lowpass as swells
 near the eye. (3) Wildlife: `whale.rhai` plays `breach_splash` delayed
-by distance/340 m/s; `birds.rhai` sparse chirps. All assets procedural
+by distance/340 m/s, placed at the splash; `birds.rhai` sparse chirps,
+each placed at one bird of the V (a different one each time). All assets procedural
 (`tools/generate_audio.py`) — ElevenLabs replacements spec'd in
 `specs/elevenlabs_audio_prompts.md`.
 Weather system ✅: `weather.rhai` + `weather` component
