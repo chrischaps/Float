@@ -495,7 +495,7 @@ Polish backlog: real M6/M8 + weather SFX from
 (reads as a card in close-up); live playtest of the scoot with the
 new passive-arm ride.
 Engine: `engine/` tracks Flint `main` with NO local changes (last pull
-2026-12-08, Flint `@@ENGINE_REV@@`, which brought December's audio work, Flint
+2026-12-08, Flint `dd5cc7ce0`, which brought December's audio work, Flint
 #2067–#2102). `git diff <flint-rev> HEAD:engine` should print nothing;
 check it before a pull. The reality-style bind-group fix that used to be
 carried here (all five styles shared one uniform cache key, so underwater
@@ -575,9 +575,14 @@ for that is no sound or bus. `--debug-mode audio` (on `flint-player`,
 `flint play`, `flint render`, or the panel's switch) draws each placed
 source's `min_distance` sphere (solid) and `max_distance` sphere (dashed)
 in its bus's colour with a line from the camera, and in play marks where
-each script one-shot played, was refused or stolen — the four `wash_*`
-loops and every slap `raft_audio.rhai` places show up on the deck edges.
-Between them they do most of what `raft_audio.debug_log` was for (the
-log still says WHY a slap fired: tier, intensity, edge). A run that asked
-for any sound ends with `[sound]` lines; `--perf-report` carries the same
-figures as `sound`.
+each script one-shot played, was refused or stolen — the `wash_*` spheres
+ring the deck edges, and the slaps `raft_audio.rhai` places are marked
+where they land. Between them they do most of what `raft_audio.debug_log`
+was for (the log still says WHY a slap fired: tier, intensity, edge). A run
+that asked for any sound ends with `[sound]` lines on the `report` log
+target (a `RUST_LOG` that leaves `report` out hides them; at 2026-12-08 a
+45 s run read `91 sounds started, 14 at once at most; ... 0 stolen` and
+`by bus: music 4, sfx 87`, no unknown names); `--perf-report` carries the
+same figures as `sound`. Scripts can read the mix too: a probe logging
+`bus_level("music").rms` read 0.0 for a whole `--music-volume 0` run while
+`bus_volume("music")` stayed 1.0 — the flag's scale sits under the game's.
