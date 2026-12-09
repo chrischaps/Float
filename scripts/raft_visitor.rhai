@@ -47,12 +47,25 @@ let cur_pitch = 0.0;
 let cur_roll = 0.0;
 let lap_t = 0.0;            // audio timers (real seconds)
 let creak_t = 0.0;
+let bed_act = 0.0;          // smoothed water activity under the visitor
+let pub_bed = -1.0;         // write guard for raft2's bed volume
 let pub_phase = -1.0;       // write guards for the published F3-panel fields
 let pub_day = -1.0;         // (set_field is deferred; only push on change)
 
 fn sstep(t) {
     let c = clamp(t, 0.0, 1.0);
     c * c * (3.0 - 2.0 * c)
+}
+
+// raft2's wash bed is an autoplay loop parked at volume 0 (the engine
+// pauses a silent loop for free). Pure helper: the write-guard state
+// lives with the caller, which stores what this returns.
+fn set_bed(raft2, vol, last) {
+    if abs(vol - last) > 0.002 || (vol == 0.0 && last != 0.0) {
+        set_field(raft2, "audio_source", "volume", vol);
+        return vol;
+    }
+    last
 }
 
 fn on_update() {
@@ -67,6 +80,7 @@ fn on_update() {
     if enabled == () { return; }    // component not landed yet (deferred writes)
     if !enabled {
         set_position(raft2, -80.0, -50.0, -80.0);
+        pub_bed = set_bed(raft2, 0.0, pub_bed);
         return;
     }
 
@@ -186,11 +200,13 @@ fn on_update() {
         cur_roll = 0.0;
         lap_t = 1.0;
         creak_t = 5.0;
+        bed_act = 0.0;
         if dbg { log("visitor: approaching, bearing " + bearing + " depart " + depart_bearing); }
     }
 
     if phase == 0 {
         set_position(raft2, -80.0, -50.0, -80.0);
+        pub_bed = set_bed(raft2, 0.0, pub_bed);
         return;
     }
 
@@ -235,6 +251,7 @@ fn on_update() {
         if u >= 1.0 {
             phase = 0;
             set_position(raft2, -80.0, -50.0, -80.0);
+            pub_bed = set_bed(raft2, 0.0, pub_bed);
             if dbg { log("visitor: gone"); }
             return;
         }
@@ -289,9 +306,42 @@ fn on_update() {
     set_position(raft2, vx, cur_y, vz);
     set_rotation(raft2, cur_pitch, yaw_deg, cur_roll);
 
-    // ── Faint water voice while it's near (spatial cap is 25 m, so
-    //    beyond 30 m we don't even ask) ──────────────────────────────
-    if dist < 30.0 {
+    // ── Its water voice (#16) ───────────────────────────────────────
+    // One reach for all of it, the bed's: raft2's audio_source
+    // min/max_distance, which the engine moves with raft2. The component
+    // curve is the engine's default rolloff 2 (a `rolloff` listed in that
+    // block, once the engine reads one, is followed here too). That curve
+    // is nearly flat at the 18 m hold (-0.7 dB), so there the volumes set
+    // the level. Between 150 m and 40 m it does the fading: the voice
+    // arrives out of the haze with the raft and goes back into it.
+    // (Before #16 the one-shots took play_sound_at's default 1-25 m reach:
+    // -30 dB at the hold, about 20 dB under the ocean bed.)
+    let near_m = get_field(raft2, "audio_source", "min_distance");
+    let far_m = get_field(raft2, "audio_source", "max_distance");
+    let ro = get_field(raft2, "audio_source", "rolloff");
+    if near_m == () { near_m = 2.0; }
+    if far_m == () { far_m = 150.0; }
+    if ro == () { ro = 2.0; }
+
+    // The bed: water working along an older, heavier hull, following the
+    // local water activity as the player's own washes do
+    // (water_ambience.rhai, attack 2 s / release 4 s), with a floor so a
+    // calm noon still has it. Edges of the visit ease over 8 s, though
+    // the falloff has it near -52 dB out at the spawn already.
+    let act = clamp(abs(ocean_velocity_y(vx, vz)) / 1.5, 0.0, 1.0);
+    let k_act = dt / 4.0;
+    if act > bed_act { k_act = dt / 2.0; }
+    bed_act += (act - bed_act) * clamp(k_act, 0.0, 1.0);
+    let env = 1.0;
+    if phase == 1 {
+        env = sstep(pt / 8.0);
+    } else if phase == 3 {
+        env = sstep((get_field(me, "raft_visitor", "depart_duration_s") - pt) / 8.0);
+    }
+    let bed = get_field(me, "raft_visitor", "bed_volume") * (0.3 + 0.7 * bed_act) * env;
+    pub_bed = set_bed(raft2, bed, pub_bed);
+
+    if dist < far_m {
         lap_t -= dt;
         if lap_t <= 0.0 {
             // Chance of a lap follows the local water activity at one of
@@ -301,8 +351,9 @@ fn on_update() {
                 let which = 1 + (random() * 3.999).to_int();
                 let vol = get_field(me, "raft_visitor", "lap_volume");
                 play_sound_at("audio/lap_" + which + ".ogg", vx, cur_y, vz,
-                    vol, random_range(0.9, 1.1));
-                if dbg { log("visitor: lap_" + which); }
+                    #{ volume: vol, pitch: random_range(0.9, 1.1),
+                       min_distance: near_m, max_distance: far_m, rolloff: ro });
+                if dbg { log("visitor: lap_" + which + " at " + dist); }
             }
             lap_t = get_field(me, "raft_visitor", "lap_min_gap_s") + random_range(0.0, 3.0);
         }
@@ -311,8 +362,9 @@ fn on_update() {
             let which = 1 + (random() * 2.999).to_int();
             let vol = get_field(me, "raft_visitor", "creak_volume");
             play_sound_at("audio/creak_" + which + ".ogg", vx, cur_y, vz,
-                vol, random_range(0.85, 1.0));
-            if dbg { log("visitor: creak_" + which); }
+                #{ volume: vol, pitch: random_range(0.85, 1.0),
+                   min_distance: near_m, max_distance: far_m, rolloff: ro });
+            if dbg { log("visitor: creak_" + which + " at " + dist); }
             creak_t = random_range(7.0, 16.0);
         }
     }

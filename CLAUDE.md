@@ -293,8 +293,20 @@ one-shot (consume-and-reset) or a short `day_length_sec`. Whale-pattern
 scheduling (window entry schedules, scrub-out cancels pending,
 storm-shy `state > 2.5`); an ACTIVE visit always completes on real
 seconds. raft2 is scene-declared parked at (-80,-50,-80) — there's no
-3D-model hide and `spawn_entity` attaches no mesh. Faint spatial
-laps/creaks reuse `lap_*`/`creak_*` inside the 25 m one-shot cap.
+3D-model hide and `spawn_entity` attaches no mesh. Its voice (#16): a
+wash bed, raft2's own `audio_source` (`wash_loop_2` at pitch 0.88, so
+it doesn't sound like your own washes; autoplay loop at volume 0,
+paused while silent, and the engine moves it with raft2).
+`raft_visitor.rhai` fades it to `bed_volume` × local water activity
+(floor 30%). The laps and creaks (`lap_*`/`creak_*`) are `play_sound_at`
+one-shots given that same reach through the options map: raft2's
+`min_distance`/`max_distance` = 2/150 m, rolloff 2 (the component
+curve; a `rolloff` listed in the block is followed once the engine reads
+one). That's −52 dB at the 140 m spawn and −0.7 dB at the hold, so the
+voice comes out of the haze with the raft, and at the hold the volumes
+set the level. A lap there is ≈ the ocean bed's level and 5 dB under
+your softest lap. Before this it took the default 1–25 m reach: −30 dB
+at the hold, ~20 dB under the bed, never heard.
 F3 Visitor panel (schema lines in `schemas/components/raft_visitor.toml`,
 Flint #744): phase/day status line + "Visit now" button
 (writes the `trigger_visit` one-shot; the script publishes `phase`/
