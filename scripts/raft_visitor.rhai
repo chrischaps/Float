@@ -309,8 +309,8 @@ fn on_update() {
     // ── Its water voice (#16) ───────────────────────────────────────
     // One reach for all of it, the bed's: raft2's audio_source
     // min/max_distance, which the engine moves with raft2. The component
-    // curve is the engine's default rolloff 2 (a `rolloff` listed in that
-    // block, once the engine reads one, is followed here too). That curve
+    // curve is the engine's default rolloff 2; since Flint #2069 the block
+    // can list a `rolloff`, and the one-shots here follow it. That curve
     // is nearly flat at the 18 m hold (-0.7 dB), so there the volumes set
     // the level. Between 150 m and 40 m it does the fading: the voice
     // arrives out of the haze with the raft and goes back into it.

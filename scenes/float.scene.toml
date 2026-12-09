@@ -244,8 +244,9 @@ shape_extents = [7.0, 0.5, 7.0]
 world_space = true
 autoplay = true
 
-# Weather audio beds: volume-faded by weather.rhai (component sources
-# have no play/stop — autoplay at 0 and fade, like the music beds).
+# Weather audio beds: volume-faded by weather.rhai (autoplay at 0 and
+# fade, like the music beds — Float's choice; play_audio/stop_audio exist
+# since Flint #2069).
 
 [entities.rain_ambience]
 [entities.rain_ambience.audio_source]
@@ -489,8 +490,9 @@ debug_log = false
 source = "raft_audio.rhai"
 
 # ── Music (M7): four time-of-day beds crossfaded by music.rhai. The
-#    engine has no play/stop script API, so sources must keep
-#    autoplay = true and start at volume 0 — the script fades them. ──
+#    sources keep autoplay = true and start at volume 0 — the script
+#    only fades them (its choice since Flint #2069 added
+#    play_audio/stop_audio; before, it was the engine's limit). ──
 
 [entities.music_day]
 [entities.music_day.audio_source]
