@@ -75,8 +75,10 @@ then its parent. Flattening the layout breaks it.
 Before zipping, the script re-reads the packaged scene and scripts and checks
 that every asset they name is actually present, including the prefix families
 scripts build by hand (`"audio/lap_" + n`). That check earns its keep: a
-one-shot whose file is missing fails *silently* at runtime — a log line, no
-sound — so a dropped `.ogg` would otherwise ship as a hole in the soundscape.
+one-shot whose file is missing plays nothing. The engine does name it, in the
+`[sound]` lines that close every run's log, but the packaged game's log goes
+to `%TEMP%\float_log.txt`, where no player will read it, so a dropped `.ogg`
+would otherwise ship as a hole in the soundscape.
 
 ## What happens out there
 

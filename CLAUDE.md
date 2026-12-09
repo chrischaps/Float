@@ -44,7 +44,9 @@ load-bearing and must not be flattened. The engine's stdout is redirected to
 that is wrong for Float. Before zipping, the script re-parses the PACKAGED
 scene + scripts and fails on any asset they name but that didn't ship
 (extension-less refs are treated as prefix families — `"audio/lap_" + n`);
-this matters because missing one-shots fail silently at runtime.
+this matters because a missing one-shot is a hole in the soundscape: the
+engine names it in the run's closing `[sound]` lines, but nobody reads
+the packaged build's `%TEMP%\float_log.txt`.
 
 Schemas are layered: `--schemas engine\schemas --schemas schemas` (game wins).
 `flint.toml` (Flint #1338) marks the project root and carries that list, the
@@ -83,8 +85,24 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
   keyframe interpolation writing set_field) — do not bake TOD into the engine.
 - Rhai APIs: `ocean_height(x,z)`, `ocean_normal(x,z)`, `ocean_velocity_y(x,z)`
   (analytic ∂h/∂t — the impact-intensity signal), `set_cursor_captured`,
-  `play_sound(name[,vol])`, `play_sound_at(name,x,y,z,vol[,pitch])`,
-  `set_audio_lowpass(hz)`.
+  `play_sound(name[,vol|opts])`, `play_sound_at(name,x,y,z,vol[,pitch])` or
+  `play_sound_at(name,x,y,z,#{volume, pitch, bus, min_distance,
+  max_distance, rolloff, max_same, doppler, send, group})`,
+  `set_audio_lowpass(hz[,fade])`.
+  Audio since the 2026-12-08 pull (Flint #2067–#2102; Float uses none of it
+  yet): `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop an
+  `audio_source` (#2069; `audio_source.rolloff` too); `play_sound_on(entity,
+  name[,opts])` hangs a sound on an entity and `set_sound_position(handle,
+  x,y,z)` moves one (#2075, with Doppler); `set_bus_volume(bus, v[,fade])`,
+  `set_bus_lowpass(bus, hz[,fade])` — the mixer runs the fade (#2074;
+  `"master"` names the main track, #2071); `set_bus_reverb` /
+  `set_bus_echo` and a `send` option (#2077); `playing_sounds([filter])`,
+  `stop_sounds([filter])`, `stop_sound_group(group[,fade])` (#2080);
+  readers `audio_level([entity])`, `bus_level(bus)`, `sound_level(handle)`,
+  `bus_volume`, `bus_lowpass`, `bus_duck_db`, `sounds_playing([bus])`
+  (#2068, #2101); `audio_buses()` and a scene's own `[audio.buses.<name>]`
+  (#2078); `set_listener_to_camera(on)` / `listener_position()` (#2098).
+  `flint script api` lists them all.
 
 ## Gotchas
 
@@ -100,25 +118,36 @@ Pull updates: `git subtree pull --prefix=engine engine main --squash`.
 - Audio routes through two Kira mixer buses — `music` and `sfx` — both
   children of the main track (the master lowpass applies to both).
   `audio_source.bus = "music"` opts a source in (default `sfx`; the four
-  `music_*` beds are tagged in the scene); one-shots are always sfx. Bus
+  `music_*` beds are tagged in the scene); Float's one-shots all play on
+  sfx (the options map takes `bus`, but no script passes it). Bus
   gain multiplies UNDER per-sound volumes, so script fades keep working.
-  Initial gains: `flint-player --music-volume X --sfx-volume Y` (also on
-  `flint play`).
-- Looping `audio_source` COMPONENT sources (`music_*`, `wash_*`, beds) must
-  keep `autoplay = true`: components have no play/stop — scripts only fade
-  their volumes. One-shots are different: `play_sound` /
+  `flint-player --music-volume X --sfx-volume Y` (also on `flint play`)
+  scale their bus for the WHOLE run, under every volume a script sets
+  (Flint #2071 — before, only where the bus started); `--mute` silences the
+  main track while sounds still play.
+- Float's looping `audio_source` COMPONENT sources (`music_*`, `wash_*`,
+  beds) are `autoplay = true` at volume 0 and scripts only fade them. That
+  is Float's choice, no longer the engine's limit: since Flint #2069
+  `play_audio(entity)` / `stop_audio(entity[,fade])` start and stop a
+  source (`autoplay = false` waits for `play_audio`). A placed (spatial)
+  loop held at volume 0 is paused by the mixer and resumes in place
+  (`sync.rs` `cull_inaudible`). One-shots: `play_sound` /
   `play_sound_at` play cached files fire-and-forget. 25 m is only
   `play_sound_at`'s DEFAULT reach: its options map takes `min_distance`,
-  `max_distance`, `rolloff` (a one-shot placed past `max_distance` is
-  never started). Distant wildlife is placed with a FLAT reach (#15):
-  `min_distance` 2000 m, so the engine's falloff stays at 1 and the
-  script's own distance line sets the level, times `PLACED_GAIN` 1.302
+  `max_distance`, `rolloff` (since Flint #54; a one-shot placed past
+  `max_distance` is never started). Distant wildlife is placed with a FLAT
+  reach (#15): `min_distance` 2000 m, so the engine's falloff stays at 1 and
+  the script's own distance line sets the level, times `PLACED_GAIN` 1.302
   — the inverse of the ears' head-on share (0.768, flint-audio
   `pan.rs` `Ears::gains`), so a sound faced is as loud as the centred
   `play_sound` it replaced (side 0.93×, behind 0.63×). Thunder stays
-  centred: a strike has a distance, no bearing.
-- Every `*.ogg` in `audio/` is auto-preloaded at scene load; a one-shot
-  referencing a file NOT in `audio/` fails silently (a log warn, no sound).
+  centred: a strike has a distance, no bearing. At most 4 placed one-shots
+  of one sound play at once (`max_same` raises it, Flint #2073).
+- Every `*.ogg` in `audio/` is auto-preloaded at scene load. A one-shot
+  referencing a file NOT in `audio/` plays nothing, but the run says so:
+  since Flint #2076 a run that asked for any sound ends with `[sound]`
+  lines naming each sound and bus asked for that doesn't exist (also the
+  F3 Audio panel and `--perf-report`'s `sound`).
 - `blend_to` writes the animator's `blend_target` field; the engine
   clears it when the crossfade completes (`skeletal_sync.rs` `write_back`,
   called from `AnimationSystem::update`). Before that fix the field was
@@ -217,7 +246,8 @@ plays a `runoff_*` breach and ARMS the edge; armed re-contact inside
 `land_window` plays a `settle_*` at the lowered `land_v_min` — needed
 because the smoothed heave lands on the back face nearly at the water's
 own speed and almost never clears `v_min`. Tuning in the
-`raft_audio` component (set `debug_log = true` to print triggers).
+`raft_audio` component (set `debug_log = true` to print triggers, or
+watch the F3 Audio panel and `--debug-mode audio` — see Debug controls).
 (2) `water_ambience.rhai` — four spatial wash loops pinned to the raft
 edges (volume follows local water activity), a foam-fizz loop following
 steepness (+ `foam_glow` bloom nights), ocean/wind bed volumes scaled by
@@ -314,7 +344,9 @@ scheduling (window entry schedules, scrub-out cancels pending,
 storm-shy `state > 2.5`); an ACTIVE visit always completes on real
 seconds. raft2 is scene-declared parked at (-80,-50,-80) — there's no
 3D-model hide and `spawn_entity` attaches no mesh. Faint spatial
-laps/creaks reuse `lap_*`/`creak_*` inside the 25 m one-shot cap.
+laps/creaks reuse `lap_*`/`creak_*`, placed at the default 25 m reach
+(only asked for inside 30 m; a `max_distance` option would carry them
+further — see #16).
 F3 Visitor panel (schema lines in `schemas/components/raft_visitor.toml`,
 Flint #744): phase/day status line + "Visit now" button
 (writes the `trigger_visit` one-shot; the script publishes `phase`/
@@ -479,11 +511,17 @@ Polish backlog: real M6/M8 + weather SFX from
 `specs/elevenlabs_audio_prompts.md`; the palm is still a sharp-edged box
 (reads as a card in close-up); live playtest of the scoot with the
 new passive-arm ride.
-Engine: `engine/` is Flint `main` exactly (last pull 2026-12-03, Flint
-`025f8843`, Float #13). The local fix Float carried (each reality style's
+Engine: `engine/` is Flint `main` exactly, with NO local changes (last pull
+2026-12-08, Flint `dd5cc7ce0`, Float #14, which brought December's audio
+work, Flint #2067–#2102; the one before was 2026-12-03, `025f8843`, Float
+#13). `git diff <flint-rev> HEAD:engine` should print nothing; check it
+before a pull. The local fix Float used to carry (each reality style's
 uniform bind group keyed by its own pass label — underwater during a drunk
 tear drew nothing) went upstream as Flint #1538, and the reality styles
-now live in the `reality` package. Engine tests:
+now live in the `reality` package. To read what a pull asks of Float:
+`bash engine/scripts/changelog.sh since <date>` (it reads `flint.toml`'s
+`[packages]`, so it prints only the packages Float carries; `--all` prints
+every package's); each entry's "What to do" line is the checklist. Engine tests:
 `cargo test --release --workspace --exclude flint-android --no-fail-fast
 --features flint-player/trace` (the Android crate only compiles for
 Android; without `--no-fail-fast` cargo stops at the first red binary;
@@ -493,7 +531,8 @@ don't compile in release — `profile::with_rings` exists only under
 package (`flint package list --built` → every one): run `build.bat` after it to
 get the slim pair back. Flint's CI does NOT run the workspace
 suite (only checks and targeted test binaries), so "CI green" upstream
-doesn't clear it. Expected red INSIDE this subtree at 3772abca (17 of
+doesn't clear it. Expected red INSIDE this subtree at 3772abca (last run
+2026-11-21; not re-run at later pulls — 17 of
 4847; none touches code Float runs): the examples layer (`fixture_scenes_cli`
 `ascii_edges`' `furniture`, `schema_cli` × 2 — Flint's root `flint.toml`
 adds `schemas/examples`, but discovery passes through `engine/` to Float);
@@ -547,3 +586,24 @@ apply live through the world's components; "Commit to File" writes them
 back into the scene TOML (day/`last_hours` are never committed — day 0 is
 the title day). Escape releases the mouse (for panel use); click
 recaptures.
+
+**Audio** (Flint #2076, any scene with an `audio_source` or a script) is
+the mixing desk: the buses as a tree (the game's volume, the player's,
+the duck as it dips, low-pass, level); every sound playing with who asked
+for it, its volume, pitch, distance and what that distance leaves of it;
+the one-shots refused past their `max_same` or stolen; and every name asked
+for that is no sound or bus. `--debug-mode audio` (on `flint-player`,
+`flint play`, `flint render`, or the panel's switch) draws each placed
+source's `min_distance` sphere (solid) and `max_distance` sphere (dashed)
+in its bus's colour with a line from the camera, and in play marks where
+each script one-shot played, was refused or stolen — the `wash_*` spheres
+ring the deck edges, and the slaps `raft_audio.rhai` places are marked
+where they land. Between them they do most of what `raft_audio.debug_log`
+was for (the log still says WHY a slap fired: tier, intensity, edge). A run
+that asked for any sound ends with `[sound]` lines on the `report` log
+target (a `RUST_LOG` that leaves `report` out hides them; at 2026-12-08 a
+45 s run read `91 sounds started, 14 at once at most; ... 0 stolen` and
+`by bus: music 4, sfx 87`, no unknown names); `--perf-report` carries the
+same figures as `sound`. Scripts can read the mix too: a probe logging
+`bus_level("music").rms` read 0.0 for a whole `--music-volume 0` run while
+`bus_volume("music")` stayed 1.0 — the flag's scale sits under the game's.
